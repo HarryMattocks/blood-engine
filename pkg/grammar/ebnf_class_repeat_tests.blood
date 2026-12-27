@@ -1,19 +1,20 @@
 /// Regression tests for EBNF character-class repetitions overlapping following bytes.
 namespace grammar
 
-priv fn ebnf_class_repeat_assert_not_match(mh: u64, input: [u8]) {
+priv fn ebnf_class_repeat_check(
+    vh: u64, src: [u8], want_forks: u32, good: [u8], bad: [u8],
+) {
+    let gh = ebnf_rep_t_compile(vh, src)
+    defer impl_grammar_free(gh)
+    assert impl_grammar_has_forks(gh) == want_forks
+    let mh = impl_matcher_new(gh)
+    assert mh != 0
+    defer impl_matcher_free(mh)
+    ebnf_rep_t_assert_accept_complete(mh, good, 1)
     assert impl_matcher_reset(mh) == BG_OK
-    let rc = impl_matcher_accept_bytes(mh, input)
+    let rc = impl_matcher_accept_bytes(mh, bad)
     assert rc == 0 || rc == 1
-    if rc == 1 {
-        assert impl_matcher_is_complete(mh) == 0
-    }
-}
-
-priv fn ebnf_class_repeat_join(parts: [str]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    for part in parts { out.push_str(part) }
-    out
+    if rc == 1 { assert impl_matcher_is_complete(mh) == 0 }
 }
 
 test "ebnf class repetition gives characters back across all dialects" {
@@ -29,42 +30,30 @@ test "ebnf class repetition gives characters back across all dialects" {
         (b"root ::= [a-z]+ (\"end\" | \"exit\")", b"theexit", b"exit"),
         (b"root ::= [a-z]+ \",\"{0} \"a\"", b"ba", b"a"),
     ]
+    // Bitmask exposes both the exit branch ('c' after "a") and EOS (after "the end").
+    let mask_cases: [([u8], [u8], u32, u32); 2] = [
+        (b"root ::= [a-b]? \"ac\"", b"a", byte_tok_id('c').to_u32(), byte_tok_id('a').to_u32()),
+        (b"root ::= [a-z ]+ \"end\"", b"the end", 0, 0),
+    ]
     for dialect in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
         let vh = ebnf_rep_t_make_vocab(dialect)
         assert vh != 0
         defer impl_vocab_free(vh)
-        for (src, good, bad) in cases {
+        for (src, good, bad) in cases { ebnf_class_repeat_check(vh, src, 1, good, bad) }
+
+        let mw = impl_vocab_mask_words(vh).to_u64()
+        let mask = Vec.filled<u32>(mw, 0)
+        for (src, prefix, tok_a, tok_b) in mask_cases {
             let gh = ebnf_rep_t_compile(vh, src)
             defer impl_grammar_free(gh)
-            assert impl_grammar_has_forks(gh) == 1
             let mh = impl_matcher_new(gh)
             assert mh != 0
             defer impl_matcher_free(mh)
-            ebnf_rep_t_assert_accept_complete(mh, good, 1)
-            ebnf_class_repeat_assert_not_match(mh, bad)
+            assert impl_matcher_accept_bytes(mh, prefix) == 1
+            assert impl_matcher_fill_bitmask(mh, mut mask.slice_mut(0, mw)) == BG_OK
+            assert mask_bit(mask.view_of(), tok_a)
+            assert mask_bit(mask.view_of(), tok_b)
         }
-
-        // Bitmask exposes both the exit branch ('c' after "a") and EOS (after "the end").
-        let mw = impl_vocab_mask_words(vh).to_u64()
-        let mask = Vec.filled<u32>(mw, 0)
-        let gh_q = ebnf_rep_t_compile(vh, b"root ::= [a-b]? \"ac\"")
-        defer impl_grammar_free(gh_q)
-        let mh_q = impl_matcher_new(gh_q)
-        assert mh_q != 0
-        defer impl_matcher_free(mh_q)
-        assert impl_matcher_accept_bytes(mh_q, b"a") == 1
-        assert impl_matcher_fill_bitmask(mh_q, mut mask.slice_mut(0, mw)) == BG_OK
-        assert mask_bit(mask.view_of(), byte_tok_id('c').to_u32())
-        assert mask_bit(mask.view_of(), byte_tok_id('a').to_u32())
-
-        let gh_end = ebnf_rep_t_compile(vh, b"root ::= [a-z ]+ \"end\"")
-        defer impl_grammar_free(gh_end)
-        let mh_end = impl_matcher_new(gh_end)
-        assert mh_end != 0
-        defer impl_matcher_free(mh_end)
-        assert impl_matcher_accept_bytes(mh_end, b"the end") == 1
-        assert impl_matcher_fill_bitmask(mh_end, mut mask.slice_mut(0, mw)) == BG_OK
-        assert mask_bit(mask.view_of(), 0)
     }
 }
 
@@ -73,21 +62,25 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
     assert vh != 0
     defer impl_vocab_free(vh)
 
-    let det_grammars: [[u8]; 9] = [
-        b"root ::= [a-z]+ \",\" [a-z]+",
-        b"root ::= [a-z]{3} \"abc\"",
-        b"root ::= ([a-b]+ \",\"){2}",
-        b"root ::= word \",\"\nword ::= [a-z]+",
-        b"root ::= [a-z]+ (\",\" | \";\")",
-        b"root ::= [a-z]+ \"a\"{0} \",\"",
-        b"root ::= [a-z]+\nunused ::= [a-z]+ \"end\"",
-        b"root ::= [a-z]+ a \"z\"\na ::= b\nb ::= a",
-        b"root ::= [a]* \"\" [a]*",
+    // Disjoint/fixed/unreachable/dead-cycle stay deterministic; nullable/multi-hop/trie overlap.
+    let fork_cases: [([u8], u32); 12] = [
+        (b"root ::= [a-z]+ \",\" [a-z]+", 0),
+        (b"root ::= [a-z]{3} \"abc\"", 0),
+        (b"root ::= ([a-b]+ \",\"){2}", 0),
+        (b"root ::= word \",\"\nword ::= [a-z]+", 0),
+        (b"root ::= [a-z]+ (\",\" | \";\")", 0),
+        (b"root ::= [a-z]+ \"a\"{0} \",\"", 0),
+        (b"root ::= [a-z]+\nunused ::= [a-z]+ \"end\"", 0),
+        (b"root ::= [a-z]+ a \"z\"\na ::= b\nb ::= a", 0),
+        (b"root ::= [a]* \"\" [a]*", 0),
+        (b"root ::= a \"end\"\na ::= b\nb ::= [a-z]+", 1),
+        (b"root ::= [a-z]+ r \"z\"\nr ::= s\ns ::= \"\"", 1),
+        (b"root ::= (\"a\" | \"b\") [a-z]+ \"end\"", 1),
     ]
-    for src in det_grammars {
+    for (src, want_forks) in fork_cases {
         let gh = ebnf_rep_t_compile(vh, src)
         defer impl_grammar_free(gh)
-        assert impl_grammar_has_forks(gh) == 0
+        assert impl_grammar_has_forks(gh) == want_forks
     }
 
     // Equivalent nested/adjacent class runs collapse to one PatSeg without forking.
@@ -102,17 +95,10 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
         (b"root ::= ([a]{2}){1,2}", 1, b"aaaa", b"aaa"),
     ]
     for (src, want_forks, good, bad) in folded {
-        let gh = ebnf_rep_t_compile(vh, src)
-        defer impl_grammar_free(gh)
-        assert impl_grammar_has_forks(gh) == want_forks
-        let mh = impl_matcher_new(gh)
-        assert mh != 0
-        defer impl_matcher_free(mh)
-        ebnf_rep_t_assert_accept_complete(mh, good, 1)
-        ebnf_class_repeat_assert_not_match(mh, bad)
+        ebnf_class_repeat_check(vh, src, want_forks, good, bad)
     }
 
-    // Shared rule DAGs reuse the per-rule class-run table for unbounded and fixed leaves.
+    // Shared rule DAGs reuse the memoized class-run table for unbounded and fixed leaves.
     for leaf in ["[a]*", "[a]"] {
         let dag = std.bytes.Bytes.new()
         dag.push_str("root ::= r0 r0 r0 r0\n")
@@ -121,28 +107,31 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
             dag.push_str("r$lv ::= r$nxt r$nxt r$nxt r$nxt\n")
         }
         dag.push_str("r16 ::= $leaf\n")
-        let gh_dag = ebnf_rep_t_compile(vh, dag.view_of())
-        defer impl_grammar_free(gh_dag)
-        assert impl_grammar_has_forks(gh_dag) == 0
         if leaf == "[a]*" {
-            let mh_dag = impl_matcher_new(gh_dag)
-            assert mh_dag != 0
-            defer impl_matcher_free(mh_dag)
-            ebnf_rep_t_assert_accept_complete(mh_dag, b"aa", 1)
-            ebnf_class_repeat_assert_not_match(mh_dag, b"b")
+            ebnf_class_repeat_check(vh, dag.view_of(), 0, b"aa", b"b")
+        } else {
+            let gh_dag = ebnf_rep_t_compile(vh, dag.view_of())
+            defer impl_grammar_free(gh_dag)
+            assert impl_grammar_has_forks(gh_dag) == 0
         }
     }
 
-    // Nullable rule gap, multi-hop rule, and ChoiceTrie prefix all detect overlap.
-    let fork_grammars: [[u8]; 3] = [
-        b"root ::= a \"end\"\na ::= b\nb ::= [a-z]+",
-        b"root ::= [a-z]+ r \"z\"\nr ::= s\ns ::= \"\"",
-        b"root ::= (\"a\" | \"b\") [a-z]+ \"end\"",
+    // Deep unused reference chains (>96 hops) must not poison memoized runs in either rule order.
+    let chain_cases: [(u64, str, u32, [u8], [u8]); 2] = [
+        (94, "root ::= [a]+ \"a\"\n", 1, b"aa", b"a"),
+        (93, "root ::= ((([a]*){256}){256}){256}\n", 0, b"aa", b"b"),
     ]
-    for src in fork_grammars {
-        let gh = ebnf_rep_t_compile(vh, src)
-        defer impl_grammar_free(gh)
-        assert impl_grammar_has_forks(gh) == 1
+    for (hops, root_def, want_forks, good, bad) in chain_cases {
+        for root_first in [false, true] {
+            let src = std.bytes.Bytes.new()
+            if root_first { src.push_str(root_def) }
+            for i in 0..hops {
+                let target = if i + 1 == hops { "root" } else { "r${i + 1}" }
+                src.push_str("r$i ::= $target\n")
+            }
+            if !root_first { src.push_str(root_def) }
+            ebnf_class_repeat_check(vh, src.view_of(), want_forks, good, bad)
+        }
     }
 
     // External continuation PCs: PC_END is conservative; structural tags and sequences stay exact.
@@ -150,37 +139,27 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
     assert compile_ebnf_into_builder(mut b_esc, b"root ::= [a-z]+", "root", PC_END) is .Some
     assert b_esc.has_forks
 
-    let seq_disj = ebnf_class_repeat_join([
-        "{\"type\":\"structural_tag\",\"format\":{\"type\":\"sequence\",\"elements\":[",
-        "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [a]+\"},",
-        "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [b]+\"}]}}",
-    ])
-    let gh_sd = impl_compile_structural_tag(vh, seq_disj.view_of(), 0)
-    assert gh_sd != 0
-    defer impl_grammar_free(gh_sd)
-    assert impl_grammar_has_forks(gh_sd) == 0
-
-    let seq_ov = ebnf_class_repeat_join([
-        "{\"type\":\"structural_tag\",\"format\":{\"type\":\"sequence\",\"elements\":[",
-        "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [a]+\"},",
-        "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [b]*\"},",
-        "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [a]+\"}]}}",
-    ])
-    let gh_so = impl_compile_structural_tag(vh, seq_ov.view_of(), 0)
-    assert gh_so != 0
-    defer impl_grammar_free(gh_so)
-    assert impl_grammar_has_forks(gh_so) == 1
-
-    let tag_ov = ebnf_class_repeat_join([
-        "{\"type\":\"structural_tag\",\"format\":{\"type\":\"tag\",",
-        "\"begin\":\"<t>\",\"grammar\":\"root ::= [a-z<]+\",\"end\":\"</t>\"}}",
-    ])
-    let gh_to = impl_compile_structural_tag(vh, tag_ov.view_of(), 0)
-    assert gh_to != 0
-    defer impl_grammar_free(gh_to)
-    assert impl_grammar_has_forks(gh_to) == 1
-    let mh_to = impl_matcher_new(gh_to)
-    assert mh_to != 0
-    defer impl_matcher_free(mh_to)
-    ebnf_rep_t_assert_accept_complete(mh_to, b"<t>a<</t>", 1)
+    let seq_head = "{\"type\":\"structural_tag\",\"format\":{\"type\":\"sequence\",\"elements\":["
+    let elem_a = "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [a]+\"}"
+    let elem_b = "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [b]+\"}"
+    let elem_bs = "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [b]*\"}"
+    let tag_ov = "{\"type\":\"structural_tag\",\"format\":{\"type\":\"tag\","
+        .concat("\"begin\":\"<t>\",\"grammar\":\"root ::= [a-z<]+\",\"end\":\"</t>\"}}")
+    let tag_cases: [(str, u32, Option<[u8]>); 3] = [
+        ("$seq_head$elem_a,$elem_b]}}", 0, .None),
+        ("$seq_head$elem_a,$elem_bs,$elem_a]}}", 1, .None),
+        (tag_ov, 1, .Some(b"<t>a<</t>")),
+    ]
+    for (spec, want_forks, good_opt) in tag_cases {
+        let gh = impl_compile_structural_tag(vh, spec, 0)
+        assert gh != 0
+        defer impl_grammar_free(gh)
+        assert impl_grammar_has_forks(gh) == want_forks
+        if good_opt is .Some(good) {
+            let mh = impl_matcher_new(gh)
+            assert mh != 0
+            defer impl_matcher_free(mh)
+            ebnf_rep_t_assert_accept_complete(mh, good, 1)
+        }
+    }
 }

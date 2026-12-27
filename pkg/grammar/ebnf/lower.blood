@@ -127,16 +127,36 @@ priv fn ebnf_merge_class_run(a: EbnfClassRun, b: EbnfClassRun) -> Option<EbnfCla
     .Some(EbnfClassRun { bm: a.bm, qmin: lo.to_u32(), qmax: hi })
 }
 
-/// Matches the 96-level recursion cap in `lower_ebnf_node` and `EBNF_SUMMARY_DEPTH_LIMIT`.
-priv const EBNF_CLASS_RUN_DEPTH_LIMIT: u32 = 96
-priv const EBNF_CLASS_RUN_STEP_LIMIT: u64 = 4096
+/// Advances right-to-left class-run coalescing with `next_run`, returning any flushed run.
+@inline
+priv fn ebnf_push_pending_run(
+    mut pending: Option<EbnfClassRun>, next_run: Option<EbnfClassRun>,
+) -> Option<EbnfClassRun> {
+    if next_run is .Some(run) && pending is .Some(prev) {
+        if ebnf_merge_class_run(run, prev) is .Some(merged) {
+            pending = .Some(merged)
+            return .None
+        }
+    }
+    let flushed = pending
+    pending = next_run
+    flushed
+}
+
+/// Emits one `Inst.PatSeg` for a folded single-byte class run ending at `next_pc`.
+@inline
+priv fn emit_ebnf_class_run(mut b: Builder, run: EbnfClassRun, next_pc: u32) -> u32 {
+    emit_inst(mut b, Inst.PatSeg {
+        bitmap: run.bm, min_len: run.qmin, max_len: run.qmax, next: next_pc,
+    })
+}
 
 @derive(Copy)
-priv enum EbnfRuleRunState {
+priv enum EbnfRunState {
     Unvisited,
     Visiting,
     NotRun,
-    Run { run: EbnfClassRun },
+    Run(EbnfClassRun),
 }
 
 /// Folds `inner{qmin, qmax}` into one `EbnfClassRun` when the repeated length set is contiguous
@@ -149,9 +169,8 @@ priv fn ebnf_fold_rep_run(inner: EbnfClassRun, qmin: u32, qmax: u32) -> Option<E
     if qmin < qmax {
         if inner.qmax == NO_BOUND {
             if m == 0 && a > 1 { return .None }
-        } else {
-            let span = (inner.qmax - inner.qmin).to_u64()
-            if m * span + 1 < a { return .None }
+        } else if m * (inner.qmax - inner.qmin).to_u64() + 1 < a {
+            return .None
         }
     }
     let lo = m * a
@@ -166,142 +185,109 @@ priv fn ebnf_fold_rep_run(inner: EbnfClassRun, qmin: u32, qmax: u32) -> Option<E
     .Some(EbnfClassRun { bm: inner.bm, qmin: lo.to_u32(), qmax: hi })
 }
 
-/// Resolves `rule_idx`'s single-class run once, marking active rules `.Visiting` so cycles yield
-/// `.None` and shared rule DAGs are evaluated linearly.
-priv fn ebnf_resolve_rule_run(
-    ast: EbnfAst, rule_idx: u64, depth: u32, mut states: Vec<EbnfRuleRunState>,
-) -> Option<EbnfClassRun> {
-    match states[rule_idx] {
-        .Run { run } => return .Some(run),
-        .NotRun | .Visiting => return .None,
-        .Unvisited => (),
-    }
-    if depth >= EBNF_CLASS_RUN_DEPTH_LIMIT {
-        states[rule_idx] = .NotRun
-        return .None
-    }
-    let root = ast.rule_roots[rule_idx]
-    if root < 0 {
-        states[rule_idx] = .NotRun
-        return .None
-    }
-    states[rule_idx] = .Visiting
-    let res = ebnf_eval_class_run(ast, root.to_u32(), depth + 1, mut states)
-    states[rule_idx] = match res {
-        .Some(run) => .Run { run },
-        .None => .NotRun,
-    }
-    res
-}
-
-/// Evaluates `node_id` while populating the per-rule `states` memo table.
-priv fn ebnf_eval_class_run(
-    ast: EbnfAst, node_id: u32, depth: u32, mut states: Vec<EbnfRuleRunState>,
-) -> Option<EbnfClassRun> {
-    if depth >= EBNF_CLASS_RUN_DEPTH_LIMIT { return .None }
-    match ast.nodes[node_id.to_u64()] {
-        .Bitmap { bm, utf8_dot } => {
-            if utf8_dot || bm_is_empty(bm) { return .None }
-            .Some(EbnfClassRun { bm, qmin: 1, qmax: 1 })
-        },
-        .Ref { rule_idx } => ebnf_resolve_rule_run(ast, rule_idx.to_u64(), depth + 1, mut states),
-        .Seq { off, len } => {
-            let acc: Option<EbnfClassRun> = .None
-            for i in 0..len.to_u64() {
-                let cid = ast.child_lists[off.to_u64() + i]
-                if ebnf_is_trivial_empty(ast, cid) { continue }
-                let .Some(run) = ebnf_eval_class_run(ast, cid, depth + 1, mut states) else {
-                    return .None
-                }
-                acc = match acc {
-                    .None => .Some(run),
-                    .Some(prev) => {
-                        let .Some(m) = ebnf_merge_class_run(prev, run) else { return .None }
-                        .Some(m)
-                    },
-                }
+/// Computes the shared per-node single-class run table iteratively in linear time so lowering and
+/// `ebnf_node_summary` agree on every node in O(1) regardless of rule-chain depth or declaration
+/// order. Active nodes are marked `.Visiting` so cycles and pure empty subtrees stay `.None`.
+priv fn ebnf_compute_node_runs(ast: EbnfAst) -> Vec<Option<EbnfClassRun>> {
+    let n = ast.nodes.len()
+    let states = Vec.filled<EbnfRunState>(n, .Unvisited)
+    let stack = std.VecDeque.new<(u32, u32)>()
+    for start in 0..n {
+        if !(states[start] is .Unvisited) { continue }
+        states[start] = .Visiting
+        stack.push_back((start.to_u32(), 0))
+        while stack.pop_back() is .Some((u, idx)) {
+            let uu = u.to_u64()
+            match ast.nodes[uu] {
+                .Empty | .Lit | .Alt => { states[uu] = .NotRun },
+                .Bitmap { bm, utf8_dot } => {
+                    states[uu] = if utf8_dot || bm_is_empty(bm) {
+                        .NotRun
+                    } else {
+                        .Run(EbnfClassRun { bm, qmin: 1, qmax: 1 })
+                    }
+                },
+                .Ref { rule_idx } => {
+                    let root = ast.rule_roots[rule_idx.to_u64()]
+                    if root < 0 {
+                        states[uu] = .NotRun
+                    } else if states[root.to_u64()] is .Unvisited {
+                        states[root.to_u64()] = .Visiting
+                        stack.push_back((u, 1))
+                        stack.push_back((root.to_u32(), 0))
+                    } else {
+                        states[uu] = if states[root.to_u64()] is .Run(run) {
+                            .Run(run)
+                        } else {
+                            .NotRun
+                        }
+                    }
+                },
+                .Rep { child, qmin, qmax } => {
+                    let cu = child.to_u64()
+                    if qmin > qmax || qmax == 0 {
+                        states[uu] = .NotRun
+                    } else if states[cu] is .Unvisited {
+                        states[cu] = .Visiting
+                        stack.push_back((u, 1))
+                        stack.push_back((child, 0))
+                    } else if states[cu] is .Run(inner)
+                        && ebnf_fold_rep_run(inner, qmin, qmax) is .Some(run)
+                    {
+                        states[uu] = .Run(run)
+                    } else {
+                        states[uu] = .NotRun
+                    }
+                },
+                .Seq { off, len } => {
+                    let i = idx
+                    let waiting = false
+                    let failed = false
+                    while i < len {
+                        let cid = ast.child_lists[off.to_u64() + i.to_u64()]
+                        if !ebnf_is_trivial_empty(ast, cid) {
+                            match states[cid.to_u64()] {
+                                .Unvisited => {
+                                    states[cid.to_u64()] = .Visiting
+                                    stack.push_back((u, i))
+                                    stack.push_back((cid, 0))
+                                    waiting = true
+                                    break
+                                },
+                                .NotRun | .Visiting => {
+                                    failed = true
+                                    break
+                                },
+                                .Run => (),
+                            }
+                        }
+                        i += 1
+                    }
+                    if waiting { continue }
+                    let acc: Option<EbnfClassRun> = .None
+                    if !failed {
+                        for k in 0..len.to_u64() {
+                            let cid = ast.child_lists[off.to_u64() + k]
+                            if !ebnf_is_trivial_empty(ast, cid)
+                                && states[cid.to_u64()] is .Run(run)
+                            {
+                                acc = if acc is .Some(prev) {
+                                    ebnf_merge_class_run(prev, run)
+                                } else {
+                                    .Some(run)
+                                }
+                                if acc is .None { break }
+                            }
+                        }
+                    }
+                    states[uu] = if acc is .Some(run) { .Run(run) } else { .NotRun }
+                },
             }
-            acc
-        },
-        .Rep { child, qmin, qmax } => {
-            if qmin > qmax || qmax == 0 { return .None }
-            let .Some(inner) = ebnf_eval_class_run(ast, child, depth + 1, mut states) else {
-                return .None
-            }
-            ebnf_fold_rep_run(inner, qmin, qmax)
-        },
-        .Empty | .Lit | .Alt => .None,
+        }
     }
-}
-
-/// Computes the shared per-rule single-class run table once per EBNF compile.
-priv fn ebnf_compute_rule_runs(ast: EbnfAst) -> Vec<Option<EbnfClassRun>> {
-    let n_rules = ast.rule_names.len()
-    let states = Vec.filled<EbnfRuleRunState>(n_rules, .Unvisited)
-    let out: Vec<Option<EbnfClassRun>> = Vec.with_capacity<Option<EbnfClassRun>>(n_rules)
-    for r in 0..n_rules {
-        out.push(ebnf_resolve_rule_run(ast, r, 0, mut states))
-    }
+    let out: Vec<Option<EbnfClassRun>> = Vec.with_capacity<Option<EbnfClassRun>>(n)
+    for s in states { out.push(if s is .Run(run) { .Some(run) } else { .None }) }
     out
-}
-
-/// Collapses `node_id` to one exact `EbnfClassRun` using the precomputed `rule_runs` table
-/// (so `.Ref` is an O(1) lookup). Both lowering and `ebnf_node_summary` pass the same
-/// `rule_runs` and start `steps` at 0 so they agree on every node. Pure empty subtrees return
-/// `.None` so existing empty-repetition lowering stays untouched.
-priv fn ebnf_class_run_inner(
-    ast: EbnfAst,
-    rule_runs: [Option<EbnfClassRun>],
-    node_id: u32,
-    depth: u32,
-    mut steps: u64,
-) -> Option<EbnfClassRun> {
-    if depth >= EBNF_CLASS_RUN_DEPTH_LIMIT || steps >= EBNF_CLASS_RUN_STEP_LIMIT { return .None }
-    steps += 1
-    match ast.nodes[node_id.to_u64()] {
-        .Bitmap { bm, utf8_dot } => {
-            if utf8_dot || bm_is_empty(bm) { return .None }
-            .Some(EbnfClassRun { bm, qmin: 1, qmax: 1 })
-        },
-        .Ref { rule_idx } => rule_runs[rule_idx.to_u64()],
-        .Seq { off, len } => {
-            let acc: Option<EbnfClassRun> = .None
-            for i in 0..len.to_u64() {
-                let cid = ast.child_lists[off.to_u64() + i]
-                if ebnf_is_trivial_empty(ast, cid) { continue }
-                let .Some(run) = ebnf_class_run_inner(
-                    ast, rule_runs, cid, depth + 1, mut steps,
-                ) else { return .None }
-                acc = match acc {
-                    .None => .Some(run),
-                    .Some(prev) => {
-                        let .Some(m) = ebnf_merge_class_run(prev, run) else { return .None }
-                        .Some(m)
-                    },
-                }
-            }
-            acc
-        },
-        .Rep { child, qmin, qmax } => {
-            if qmin > qmax || qmax == 0 { return .None }
-            let .Some(inner) = ebnf_class_run_inner(
-                ast, rule_runs, child, depth + 1, mut steps,
-            ) else { return .None }
-            ebnf_fold_rep_run(inner, qmin, qmax)
-        },
-        .Empty | .Lit | .Alt => .None,
-    }
-}
-
-/// Collapses `node_id` with a fresh per-call step budget and adds visited nodes into `work`.
-@inline
-priv fn ebnf_class_run(
-    ast: EbnfAst, rule_runs: [Option<EbnfClassRun>], node_id: u32, mut work: u64,
-) -> Option<EbnfClassRun> {
-    let steps: u64 = 0
-    let res = ebnf_class_run_inner(ast, rule_runs, node_id, 0, mut steps)
-    work += steps
-    res
 }
 
 /// Emit bytecode for a character-class or UTF-8 `.` / `[^...]` bitmap ending at `next_pc`.
@@ -347,7 +333,7 @@ priv fn lower_ebnf_node(
     mut b: Builder,
     ast: EbnfAst,
     rule_entry_pcs: [u32],
-    rule_runs: [Option<EbnfClassRun>],
+    node_runs: [Option<EbnfClassRun>],
     node_id: u32,
     next_pc: u32,
 ) -> Option<u32> {
@@ -357,7 +343,7 @@ priv fn lower_ebnf_node(
         return .None
     };
     b.parse_depth += 1u32;
-    let res = lower_ebnf_node_inner(mut b, ast, rule_entry_pcs, rule_runs, node_id, next_pc)
+    let res = lower_ebnf_node_inner(mut b, ast, rule_entry_pcs, node_runs, node_id, next_pc)
     b.parse_depth -= 1u32;
     res
 }
@@ -366,7 +352,7 @@ priv fn lower_ebnf_node_inner(
     mut b: Builder,
     ast: EbnfAst,
     rule_entry_pcs: [u32],
-    rule_runs: [Option<EbnfClassRun>],
+    node_runs: [Option<EbnfClassRun>],
     node_id: u32,
     next_pc: u32,
 ) -> Option<u32> {
@@ -390,47 +376,24 @@ priv fn lower_ebnf_node_inner(
             .Some(emit_inst(mut b, Inst.Call { callee: callee_pc, ret: next_pc }))
         }
         .Seq { off, len } => {
-            let cur_next: u32 = next_pc
+            let cur_next = next_pc
             let pending: Option<EbnfClassRun> = .None
             let i = len.to_u64()
             while i > 0 {
                 i -= 1
                 let child_id = ast.child_lists[off.to_u64() + i]
                 if ebnf_is_trivial_empty(ast, child_id) { continue }
-                let run_steps: u64 = 0
-                if ebnf_class_run(ast, rule_runs, child_id, mut run_steps) is .Some(run) {
-                    if pending is .Some(prev) {
-                        if ebnf_merge_class_run(run, prev) is .Some(merged) {
-                            pending = .Some(merged)
-                        } else {
-                            let .Some(ppc) = emit_ebnf_bitmap_node(
-                                mut b, prev.bm, false, prev.qmin, prev.qmax, cur_next,
-                            ) else { return .None }
-                            cur_next = ppc
-                            pending = .Some(run)
-                        }
-                    } else {
-                        pending = .Some(run)
-                    }
-                    continue
+                let run_opt = node_runs[child_id.to_u64()]
+                if ebnf_push_pending_run(mut pending, run_opt) is .Some(prev) {
+                    cur_next = emit_ebnf_class_run(mut b, prev, cur_next)
                 }
-                if pending is .Some(prev) {
-                    let .Some(ppc) = emit_ebnf_bitmap_node(
-                        mut b, prev.bm, false, prev.qmin, prev.qmax, cur_next,
-                    ) else { return .None }
-                    cur_next = ppc
-                    pending = .None
+                if run_opt is .None {
+                    cur_next = lower_ebnf_node(
+                        mut b, ast, rule_entry_pcs, node_runs, child_id, cur_next,
+                    )?
                 }
-                let .Some(cpc) = lower_ebnf_node(
-                    mut b, ast, rule_entry_pcs, rule_runs, child_id, cur_next,
-                ) else { return .None }
-                cur_next = cpc
             }
-            if pending is .Some(prev) {
-                return emit_ebnf_bitmap_node(
-                    mut b, prev.bm, false, prev.qmin, prev.qmax, cur_next,
-                )
-            }
+            if pending is .Some(prev) { cur_next = emit_ebnf_class_run(mut b, prev, cur_next) }
             .Some(cur_next)
         }
         .Alt { off, len } => {
@@ -475,7 +438,7 @@ priv fn lower_ebnf_node_inner(
             for i in 0..len.to_u64() {
                 let cid: u32 = ast.child_lists[off.to_u64() + i];
                 let .Some(bpc) = lower_ebnf_node(
-                    mut b, ast, rule_entry_pcs, rule_runs, cid, next_pc,
+                    mut b, ast, rule_entry_pcs, node_runs, cid, next_pc,
                 ) else { return .None }
                 pcs.push(bpc);
             };
@@ -486,9 +449,8 @@ priv fn lower_ebnf_node_inner(
             if qmax == 0u32 { return .Some(next_pc) };
 
             // Fast path: contiguous single-byte class repetition -> one `Inst.PatSeg`.
-            let run_steps: u64 = 0
-            if ebnf_class_run(ast, rule_runs, node_id, mut run_steps) is .Some(run) {
-                return emit_ebnf_bitmap_node(mut b, run.bm, false, run.qmin, run.qmax, next_pc)
+            if node_runs[node_id.to_u64()] is .Some(run) {
+                return .Some(emit_ebnf_class_run(mut b, run, next_pc))
             }
             if ast.nodes[child.to_u64()] is .Bitmap { bm, utf8_dot } {
                 return emit_ebnf_bitmap_node(mut b, bm, utf8_dot, qmin, qmax, next_pc)
@@ -500,7 +462,7 @@ priv fn lower_ebnf_node_inner(
                 b.has_forks = true;
                 let loop_pc: u32 = emit_inst(mut b, Inst.End);
                 let .Some(body_pc) = lower_ebnf_node(
-                    mut b, ast, rule_entry_pcs, rule_runs, child, loop_pc,
+                    mut b, ast, rule_entry_pcs, node_runs, child, loop_pc,
                 ) else { return .None }
                 if b.err_code != 0i32 { return .None };
                 if body_pc == loop_pc {
@@ -516,7 +478,7 @@ priv fn lower_ebnf_node_inner(
                 let r: u32 = 0u32;
                 while r < rem {
                     let .Some(opt_body) = lower_ebnf_node(
-                        mut b, ast, rule_entry_pcs, rule_runs, child, cur_next,
+                        mut b, ast, rule_entry_pcs, node_runs, child, cur_next,
                     ) else { return .None }
                     if b.err_code != 0i32 { return .None };
                     if opt_body == cur_next { return .Some(cur_next) };
@@ -528,7 +490,7 @@ priv fn lower_ebnf_node_inner(
             let k: u32 = 0u32;
             while k < qmin {
                 let .Some(req_body) = lower_ebnf_node(
-                    mut b, ast, rule_entry_pcs, rule_runs, child, cur_next,
+                    mut b, ast, rule_entry_pcs, node_runs, child, cur_next,
                 ) else { return .None }
                 if b.err_code != 0i32 { return .None };
                 if req_body == cur_next { break };
@@ -659,18 +621,18 @@ priv fn compile_ebnf_into_builder(
         rule_entry_pcs.push(emit_inst(mut b, Inst.End));
     };
 
-    let rule_runs = ebnf_compute_rule_runs(ast)
+    let node_runs = ebnf_compute_node_runs(ast)
     for i in 0..n_rules {
         let r_root: u32 = ast.rule_roots[i].to_u32();
         let .Some(body_pc) = lower_ebnf_node(
-            mut b, ast, rule_entry_pcs.view_of(), rule_runs.view_of(), r_root, PC_END,
+            mut b, ast, rule_entry_pcs.view_of(), node_runs.view_of(), r_root, PC_END,
         ) else { return .None }
         b.insts[rule_entry_pcs[i].to_u64()] = Inst.Jump { target: body_pc };
     };
 
     if b.err_code == 0 && !b.has_forks
         && ebnf_patseg_overlaps_follow(
-            b, ast, rule_runs.view_of(), start_rule.to_u64(), next_pc,
+            b, ast, node_runs.view_of(), start_rule.to_u64(), next_pc,
         ) is .Overlap
     {
         b.has_forks = true

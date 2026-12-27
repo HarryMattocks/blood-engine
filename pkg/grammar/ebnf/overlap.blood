@@ -4,9 +4,8 @@ namespace grammar
 priv const BM_EMPTY: [u64; 4] = [0; 4]
 priv const BM_ALL: [u64; 4] = [std.u64.MAX; 4]
 priv const EBNF_FIRST_STEP_LIMIT: u64 = 64
-priv const EBNF_FIRST_CALL_LIMIT: u64 = 16
 priv const EBNF_OVERLAP_WORK_LIMIT: u64 = 262144
-priv const EBNF_SUMMARY_DEPTH_LIMIT: u32 = 96
+priv const EBNF_DEPTH_LIMIT: u32 = 96
 
 @derive(Copy)
 priv enum EbnfOverlap {
@@ -24,26 +23,12 @@ priv struct EbnfSummary {
     priv overlap: bool,
 }
 
-priv const EBNF_SUM_DEAD: EbnfSummary = EbnfSummary {
-    first: BM_EMPTY,
-    tail_var: BM_EMPTY,
-    nullable: false,
-    overlap: false,
-}
-
-priv const EBNF_SUM_EMPTY: EbnfSummary = EbnfSummary {
-    first: BM_EMPTY,
-    tail_var: BM_EMPTY,
-    nullable: true,
-    overlap: false,
-}
-
-priv const EBNF_SUM_OVERLAP: EbnfSummary = EbnfSummary {
-    first: BM_ALL,
-    tail_var: BM_ALL,
-    nullable: true,
-    overlap: true,
-}
+priv const EBNF_SUM_DEAD: EbnfSummary =
+    EbnfSummary { first: BM_EMPTY, tail_var: BM_EMPTY, nullable: false, overlap: false }
+priv const EBNF_SUM_EMPTY: EbnfSummary =
+    EbnfSummary { first: BM_EMPTY, tail_var: BM_EMPTY, nullable: true, overlap: false }
+priv const EBNF_SUM_OVERLAP: EbnfSummary =
+    EbnfSummary { first: BM_ALL, tail_var: BM_ALL, nullable: true, overlap: true }
 
 @inline
 priv fn ebnf_summary_eq(a: EbnfSummary, b: EbnfSummary) -> bool {
@@ -71,27 +56,17 @@ priv fn ebnf_seq_summary(a: EbnfSummary, b: EbnfSummary) -> EbnfSummary {
     }
 }
 
-@inline
-priv fn ebnf_alt_summary(a: EbnfSummary, b: EbnfSummary) -> EbnfSummary {
-    EbnfSummary {
-        first: bm_or(a.first, b.first),
-        tail_var: bm_or(a.tail_var, b.tail_var),
-        nullable: a.nullable || b.nullable,
-        overlap: a.overlap || b.overlap,
-    }
-}
-
-/// Summarizes `node_id` using current `rule_sums`, mirroring `lower_ebnf_node_inner`'s
-/// right-to-left `EbnfClassRun` coalescing so folded single-`PatSeg` runs stay disjoint.
+/// Summarizes `node_id` using current `rule_sums`, sharing `ebnf_push_pending_run` with
+/// `lower_ebnf_node_inner` so folded single-`PatSeg` runs stay disjoint.
 priv fn ebnf_node_summary(
     ast: EbnfAst,
-    rule_runs: [Option<EbnfClassRun>],
+    node_runs: [Option<EbnfClassRun>],
     rule_sums: [EbnfSummary],
     node_id: u32,
     depth: u32,
     mut work: u64,
 ) -> EbnfSummary {
-    if depth >= EBNF_SUMMARY_DEPTH_LIMIT || work >= EBNF_OVERLAP_WORK_LIMIT {
+    if depth >= EBNF_DEPTH_LIMIT || work >= EBNF_OVERLAP_WORK_LIMIT {
         work = EBNF_OVERLAP_WORK_LIMIT + 1
         return EBNF_SUM_OVERLAP
     }
@@ -122,103 +97,44 @@ priv fn ebnf_node_summary(
                 i -= 1
                 let cid = ast.child_lists[off.to_u64() + i]
                 if ebnf_is_trivial_empty(ast, cid) { continue }
-                let run_opt = ebnf_class_run(ast, rule_runs, cid, mut work)
-                if work > EBNF_OVERLAP_WORK_LIMIT { return EBNF_SUM_OVERLAP }
-                if run_opt is .Some(run) {
-                    if pending is .Some(prev) {
-                        if ebnf_merge_class_run(run, prev) is .Some(merged) {
-                            pending = .Some(merged)
-                        } else {
-                            acc = ebnf_seq_summary(ebnf_run_summary(prev), acc)
-                            pending = .Some(run)
-                        }
-                    } else {
-                        pending = .Some(run)
-                    }
-                    if acc.overlap { return acc }
-                    continue
-                }
-                if pending is .Some(prev) {
+                let run_opt = node_runs[cid.to_u64()]
+                if ebnf_push_pending_run(mut pending, run_opt) is .Some(prev) {
                     acc = ebnf_seq_summary(ebnf_run_summary(prev), acc)
-                    pending = .None
                 }
-                let cs = ebnf_node_summary(ast, rule_runs, rule_sums, cid, depth + 1, mut work)
-                acc = ebnf_seq_summary(cs, acc)
+                if run_opt is .None && !acc.overlap {
+                    let cs = ebnf_node_summary(ast, node_runs, rule_sums, cid, depth + 1, mut work)
+                    acc = ebnf_seq_summary(cs, acc)
+                }
                 if acc.overlap { return acc }
             }
-            if pending is .Some(prev) {
-                acc = ebnf_seq_summary(ebnf_run_summary(prev), acc)
-            }
+            if pending is .Some(prev) { acc = ebnf_seq_summary(ebnf_run_summary(prev), acc) }
             acc
         },
         .Alt { off, len } => {
             let acc = EBNF_SUM_DEAD
             for i in 0..len.to_u64() {
                 let cid = ast.child_lists[off.to_u64() + i]
-                let cs = ebnf_node_summary(ast, rule_runs, rule_sums, cid, depth + 1, mut work)
-                acc = ebnf_alt_summary(acc, cs)
+                let cs = ebnf_node_summary(ast, node_runs, rule_sums, cid, depth + 1, mut work)
+                acc = EbnfSummary {
+                    first: bm_or(acc.first, cs.first),
+                    tail_var: bm_or(acc.tail_var, cs.tail_var),
+                    nullable: acc.nullable || cs.nullable,
+                    overlap: acc.overlap || cs.overlap,
+                }
                 if acc.overlap { return acc }
             }
             acc
         },
         .Rep { child, qmin, qmax } => {
             if qmax == 0 { return EBNF_SUM_EMPTY }
-            let run_opt = ebnf_class_run(ast, rule_runs, node_id, mut work)
-            if work > EBNF_OVERLAP_WORK_LIMIT { return EBNF_SUM_OVERLAP }
-            if run_opt is .Some(run) { return ebnf_run_summary(run) }
-            let cs = ebnf_node_summary(ast, rule_runs, rule_sums, child, depth + 1, mut work)
+            if node_runs[node_id.to_u64()] is .Some(run) { return ebnf_run_summary(run) }
+            let cs = ebnf_node_summary(ast, node_runs, rule_sums, child, depth + 1, mut work)
             EbnfSummary {
                 first: cs.first,
                 tail_var: cs.tail_var,
                 nullable: qmin == 0 || cs.nullable,
                 overlap: cs.overlap || (qmax >= 2 && bm_overlaps(cs.tail_var, cs.first)),
             }
-        },
-    }
-}
-
-/// Collects live rule references inside `node_id` (skipping `{0}` repetitions), recording reverse
-/// `callers` edges and enqueueing newly discovered rules onto `bfs`. Returns `false` over budget.
-priv fn ebnf_collect_refs(
-    ast: EbnfAst,
-    owner: u32,
-    node_id: u32,
-    depth: u32,
-    mut reachable: Vec<bool>,
-    mut callers: Vec<Vec<u32>>,
-    mut bfs: std.VecDeque<u32>,
-    mut work: u64,
-) -> bool {
-    if depth >= EBNF_SUMMARY_DEPTH_LIMIT || work >= EBNF_OVERLAP_WORK_LIMIT { return false }
-    work += 1
-    match ast.nodes[node_id.to_u64()] {
-        .Empty | .Lit | .Bitmap => true,
-        .Ref { rule_idx } => {
-            let ru = rule_idx.to_u64()
-            let clen = callers[ru].len()
-            if clen == 0 || callers[ru][clen - 1] != owner { callers[ru].push(owner) }
-            if !reachable[ru] {
-                reachable[ru] = true
-                bfs.push_back(rule_idx)
-            }
-            true
-        },
-        .Seq { off, len } | .Alt { off, len } => {
-            for i in 0..len.to_u64() {
-                let cid = ast.child_lists[off.to_u64() + i]
-                if !ebnf_collect_refs(
-                    ast, owner, cid, depth + 1, mut reachable, mut callers, mut bfs, mut work,
-                ) {
-                    return false
-                }
-            }
-            true
-        },
-        .Rep { child, qmax, .. } => {
-            if qmax == 0 { return true }
-            ebnf_collect_refs(
-                ast, owner, child, depth + 1, mut reachable, mut callers, mut bfs, mut work,
-            )
         },
     }
 }
@@ -231,13 +147,6 @@ priv fn ebnf_pc_first(b: Builder, start_pc: u32) -> [u64; 4] {
     let rlen: u64 = 0
     let pc = start_pc
     for _ in 0..EBNF_FIRST_STEP_LIMIT {
-        if pc == PC_EOF { return acc }
-        if pc == PC_END {
-            if rlen == 0 { return BM_ALL }
-            rlen -= 1
-            pc = rets[rlen]
-            continue
-        }
         if pc.to_u64() >= b.insts.len() { return BM_ALL }
         match b.insts[pc.to_u64()] {
             .Eof => { return acc },
@@ -248,7 +157,7 @@ priv fn ebnf_pc_first(b: Builder, start_pc: u32) -> [u64; 4] {
             },
             .Jump { target } => { pc = target },
             .Call { callee, ret } => {
-                if rlen >= EBNF_FIRST_CALL_LIMIT { return BM_ALL }
+                if rlen >= rets.len() { return BM_ALL }
                 rets[rlen] = ret
                 rlen += 1
                 pc = callee
@@ -256,11 +165,10 @@ priv fn ebnf_pc_first(b: Builder, start_pc: u32) -> [u64; 4] {
             .Lit { off, len, next } => {
                 if len == 0 {
                     pc = next
-                } else if off.to_u64() < b.lits.len() {
+                } else {
+                    if off.to_u64() >= b.lits.len() { return BM_ALL }
                     bm_set_raw(mut acc, b.lits[off.to_u64()])
                     return acc
-                } else {
-                    return BM_ALL
                 }
             },
             .PatSeg { bitmap, min_len, max_len, next } => {
@@ -275,14 +183,9 @@ priv fn ebnf_pc_first(b: Builder, start_pc: u32) -> [u64; 4] {
                 let eoff = node.edge_off.to_u64()
                 let elen = node.edge_len.to_u64()
                 if elen > 256 || eoff + elen > b.ct_edges.len() { return BM_ALL }
-                for k in 0..elen {
-                    bm_set_raw(mut acc, b.ct_edges[eoff + k].byte)
-                }
-                if node.target_pc >= 0 {
-                    pc = node.target_pc.to_u32()
-                } else {
-                    return acc
-                }
+                for k in 0..elen { bm_set_raw(mut acc, b.ct_edges[eoff + k].byte) }
+                if node.target_pc < 0 { return acc }
+                pc = node.target_pc.to_u32()
             },
             .Fork | .Ws | .ObjOpen | .ObjAfter
                 | .DynObjOpen | .DynObjKey | .DynObjAfter | .DynExtraKey
@@ -301,7 +204,7 @@ priv fn ebnf_pc_first(b: Builder, start_pc: u32) -> [u64; 4] {
 priv fn ebnf_patseg_overlaps_follow(
     b: Builder,
     ast: EbnfAst,
-    rule_runs: [Option<EbnfClassRun>],
+    node_runs: [Option<EbnfClassRun>],
     start_rule: u64,
     next_pc: u32,
 ) -> EbnfOverlap {
@@ -312,19 +215,40 @@ priv fn ebnf_patseg_overlaps_follow(
     for _ in 0..n_rules { callers.push([]) }
     let bfs = std.VecDeque.new<u32>()
     let queue = std.VecDeque.new<u32>()
+    let stack = std.VecDeque.new<u32>()
     let work: u64 = 0
 
+    // Discover reachable rules (skipping `{0}` repetitions) and record reverse caller edges.
     reachable[start_rule] = true
     bfs.push_back(start_rule.to_u32())
     while bfs.pop_front() is .Some(r) {
         let ru = r.to_u64()
         in_queue[ru] = true
         queue.push_front(r)
-        let root_id = ast.rule_roots[ru].to_u32()
-        if !ebnf_collect_refs(
-            ast, r, root_id, 0, mut reachable, mut callers, mut bfs, mut work,
-        ) {
-            return .Overlap
+        stack.push_back(ast.rule_roots[ru].to_u32())
+        while stack.pop_back() is .Some(nid) {
+            if work >= EBNF_OVERLAP_WORK_LIMIT { return .Overlap }
+            work += 1
+            match ast.nodes[nid.to_u64()] {
+                .Empty | .Lit | .Bitmap => (),
+                .Ref { rule_idx } => {
+                    let tu = rule_idx.to_u64()
+                    let clen = callers[tu].len()
+                    if clen == 0 || callers[tu][clen - 1] != r { callers[tu].push(r) }
+                    if !reachable[tu] {
+                        reachable[tu] = true
+                        bfs.push_back(rule_idx)
+                    }
+                },
+                .Seq { off, len } | .Alt { off, len } => {
+                    let n = len.to_u64()
+                    if stack.len() + n > EBNF_OVERLAP_WORK_LIMIT - work { return .Overlap }
+                    for i in 0..n { stack.push_back(ast.child_lists[off.to_u64() + i]) }
+                },
+                .Rep { child, qmax, .. } => {
+                    if qmax > 0 { stack.push_back(child) }
+                },
+            }
         }
     }
 
@@ -338,7 +262,7 @@ priv fn ebnf_patseg_overlaps_follow(
         let ru = r.to_u64()
         in_queue[ru] = false
         let ns = ebnf_node_summary(
-            ast, rule_runs, sums.view_of(), ast.rule_roots[ru].to_u32(), 0, mut work,
+            ast, node_runs, sums.view_of(), ast.rule_roots[ru].to_u32(), 0, mut work,
         )
         if ns.overlap || work > EBNF_OVERLAP_WORK_LIMIT { return .Overlap }
         if !ebnf_summary_eq(ns, sums[ru]) {
@@ -354,6 +278,9 @@ priv fn ebnf_patseg_overlaps_follow(
     }
 
     let root_tail = sums[start_rule].tail_var
-    if bm_is_empty(root_tail) { return .Disjoint }
-    if bm_overlaps(root_tail, ebnf_pc_first(b, next_pc)) { .Overlap } else { .Disjoint }
+    if !bm_is_empty(root_tail) && bm_overlaps(root_tail, ebnf_pc_first(b, next_pc)) {
+        .Overlap
+    } else {
+        .Disjoint
+    }
 }
