@@ -826,9 +826,8 @@ struct UiGpu {
     RetiredRes                 *retired_res;
     size_t                      retired_res_len;
     size_t                      retired_res_cap;
-    RetiredSrv                 *retired_srv;
+    RetiredSrv                  retired_srv[SRV_TEX_POOL_CAP];
     size_t                      retired_srv_len;
-    size_t                      retired_srv_cap;
     uint64_t                    drawn_img_mask[(MAX_IMAGES + 63u) / 64u];
     uint64_t                    drawn_ext_mask[(UI_MAX_EXTERNAL + 63u) / 64u];
 
@@ -1394,8 +1393,22 @@ static bool configure_targets(UiGpu *g) {
 }
 
 static uint64_t completed_fence(const UiGpu *g) {
-    if (!g || !g->fence) return UINT64_MAX;
-    return ID3D12Fence_GetCompletedValue(g->fence);
+    return (g && g->fence) ? ID3D12Fence_GetCompletedValue(g->fence) : UINT64_MAX;
+}
+
+static bool fence_done(const UiGpu *g, uint64_t val) {
+    return val != FENCE_PENDING && (val == 0uLL || completed_fence(g) >= val);
+}
+
+static uint64_t last_upload_fence(const UiGpu *g) {
+    return g->upload_fence[(g->upload_ix + UPLOAD_ALLOC_COUNT - 1u) % UPLOAD_ALLOC_COUNT];
+}
+
+static bool upload_batch_full(const UiGpu *g, uint64_t extra) {
+    return g->upload_state == UPLOAD_RECORDING &&
+        (g->upload_pending_ops >= UPLOAD_FLUSH_OPS ||
+         g->upload_pending_bytes >= UPLOAD_FLUSH_BYTES ||
+         UPLOAD_FLUSH_BYTES - g->upload_pending_bytes < extra);
 }
 
 static void free_srv_slot_now(UiGpu *g, uint32_t slot) {
@@ -1410,97 +1423,62 @@ static void reap_retired(UiGpu *g) {
     uint64_t done = completed_fence(g);
     bool removed = (done == UINT64_MAX) || device_is_removed(g);
     if (!removed && done == 0uLL) return;
-    size_t wr = 0u;
+    size_t wr = 0u, ws = 0u;
     for (size_t i = 0u; i < g->retired_res_len; i++) {
         RetiredRes it = g->retired_res[i];
-        if (it.fence != FENCE_PENDING && (removed || it.fence <= done)) {
-            COM_RELEASE(it.res);
-        } else {
-            g->retired_res[wr++] = it;
-        }
+        if (it.fence != FENCE_PENDING && (removed || it.fence <= done)) COM_RELEASE(it.res);
+        else g->retired_res[wr++] = it;
     }
-    g->retired_res_len = wr;
-
-    size_t ws = 0u;
     for (size_t i = 0u; i < g->retired_srv_len; i++) {
         RetiredSrv it = g->retired_srv[i];
-        if (removed || it.fence <= done) {
-            free_srv_slot_now(g, it.slot);
-        } else {
-            g->retired_srv[ws++] = it;
-        }
+        if (removed || it.fence <= done) free_srv_slot_now(g, it.slot);
+        else g->retired_srv[ws++] = it;
     }
+    g->retired_res_len = wr;
     g->retired_srv_len = ws;
-}
-
-static bool grow_retire_buf(
-    void **buf, size_t len, size_t *cap, size_t extra, size_t elem_size
-) {
-    if (extra == 0u) return true;
-    if (len <= *cap && extra <= *cap - len) return true;
-    if (extra > SIZE_MAX - len) return false;
-    size_t need = len + extra;
-    size_t next_cap = *cap ? *cap : 64u;
-    while (next_cap < need) {
-        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }
-        next_cap *= 2u;
-    }
-    if (next_cap > SIZE_MAX / elem_size) return false;
-    void *next = realloc(*buf, next_cap * elem_size);
-    if (!next) return false;
-    *buf = next;
-    *cap = next_cap;
-    return true;
 }
 
 static bool reserve_retired_res(UiGpu *g, size_t extra) {
     reap_retired(g);
-    void *p = g->retired_res;
-    bool ok = grow_retire_buf(
-        &p, g->retired_res_len, &g->retired_res_cap, extra, sizeof(RetiredRes)
-    );
-    if (ok) g->retired_res = (RetiredRes *)p;
-    return ok;
+    size_t len = g->retired_res_len, cap = g->retired_res_cap;
+    if (extra == 0u || (len <= cap && extra <= cap - len)) return true;
+    if (extra > SIZE_MAX - len) return false;
+    size_t need = len + extra, next_cap = cap ? cap : 64u;
+    while (next_cap < need) {
+        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }
+        next_cap *= 2u;
+    }
+    if (next_cap > SIZE_MAX / sizeof(RetiredRes)) return false;
+    RetiredRes *next = realloc(g->retired_res, next_cap * sizeof(RetiredRes));
+    if (!next) return false;
+    g->retired_res = next;
+    g->retired_res_cap = next_cap;
+    return true;
 }
 
-static bool reserve_retired_srv(UiGpu *g, size_t extra) {
-    reap_retired(g);
-    void *p = g->retired_srv;
-    bool ok = grow_retire_buf(
-        &p, g->retired_srv_len, &g->retired_srv_cap, extra, sizeof(RetiredSrv)
-    );
-    if (ok) g->retired_srv = (RetiredSrv *)p;
-    return ok;
+static void stamp_slots_batch(TexSlot *slots, uint32_t n, uint64_t batch_id, uint64_t sig) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (slots[i].upload_batch_id != batch_id) continue;
+        slots[i].upload_batch_id = 0uLL;
+        slots[i].upload_fence = sig;
+    }
 }
 
 static void stamp_upload_batch_fence(UiGpu *g, uint64_t batch_id, uint64_t sig) {
     for (size_t i = 0u; i < g->retired_res_len; i++) {
-        if (g->retired_res[i].fence == FENCE_PENDING) {
-            g->retired_res[i].fence = sig;
-        }
+        if (g->retired_res[i].fence == FENCE_PENDING) g->retired_res[i].fence = sig;
     }
-    for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
-        if (g->images[i].upload_batch_id == batch_id) {
-            g->images[i].upload_batch_id = 0uLL;
-            g->images[i].upload_fence = sig;
-        }
-    }
-    for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
-        if (g->externals[i].upload_batch_id == batch_id) {
-            g->externals[i].upload_batch_id = 0uLL;
-            g->externals[i].upload_fence = sig;
-        }
-    }
+    stamp_slots_batch(g->images, MAX_IMAGES, batch_id, sig);
+    stamp_slots_batch(g->externals, UI_MAX_EXTERNAL, batch_id, sig);
 }
 
 static void stamp_mask_fence(
-    TexSlot *slots, uint32_t count, const uint64_t *mask, uint32_t words, uint64_t sig
+    TexSlot *slots, uint32_t count, const uint64_t *mask, uint64_t sig
 ) {
-    for (uint32_t wi = 0u; wi < words; wi++) {
-        uint64_t m = mask[wi];
-        for (uint32_t b = 0u; b < 64u && m != 0uLL; b++, m >>= 1u) {
+    for (uint32_t wi = 0u, words = (count + 63u) / 64u; wi < words; wi++) {
+        for (uint64_t m = mask[wi], b = 0u; m != 0uLL; b++, m >>= 1u) {
             if ((m & 1uLL) == 0uLL) continue;
-            uint32_t idx = wi * 64u + b;
+            uint32_t idx = wi * 64u + (uint32_t)b;
             if (idx < count && slots[idx].tex) slots[idx].draw_fence = sig;
         }
     }
@@ -1508,13 +1486,8 @@ static void stamp_mask_fence(
 
 static void mark_drawn_tex_fence(UiGpu *g, uint64_t sig) {
     if (!g || sig == 0uLL) return;
-    stamp_mask_fence(
-        g->images, MAX_IMAGES, g->drawn_img_mask, (uint32_t)((MAX_IMAGES + 63u) / 64u), sig
-    );
-    stamp_mask_fence(
-        g->externals, UI_MAX_EXTERNAL, g->drawn_ext_mask,
-        (uint32_t)((UI_MAX_EXTERNAL + 63u) / 64u), sig
-    );
+    stamp_mask_fence(g->images, MAX_IMAGES, g->drawn_img_mask, sig);
+    stamp_mask_fence(g->externals, UI_MAX_EXTERNAL, g->drawn_ext_mask, sig);
 }
 
 static bool flush_uploads(UiGpu *g) {
@@ -1539,8 +1512,7 @@ static bool flush_uploads(UiGpu *g) {
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->upload_cmd };
     ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
     uint64_t sig = ++g->fence_next;
-    HRESULT shr = ID3D12CommandQueue_Signal(g->shared->queue, g->fence, sig);
-    if (FAILED(shr)) {
+    if (FAILED(ID3D12CommandQueue_Signal(g->shared->queue, g->fence, sig))) {
         g->fence_next--;
         g->device_lost = true;
         g->upload_fence[ui] = FENCE_PENDING;
@@ -1558,22 +1530,11 @@ static bool flush_uploads(UiGpu *g) {
     return true;
 }
 
-static bool has_inflight_work(const UiGpu *g) {
-    if (!g) return false;
-    if (g->retired_res_len > 0u || g->retired_srv_len > 0u) return true;
-    if (g->upload_state == UPLOAD_RECORDING) return true;
-    uint64_t done = completed_fence(g);
-    return done != UINT64_MAX && done < g->fence_next;
-}
-
 static bool drain_uploads_and_reap(UiGpu *g) {
     if (!g) return true;
     reap_retired(g);
     if (g->upload_state == UPLOAD_RECORDING && !flush_uploads(g)) return false;
-    if (!wait_gpu_idle(g)) {
-        g->device_lost = true;
-        return false;
-    }
+    if (!wait_gpu_idle(g)) { g->device_lost = true; return false; }
     reap_retired(g);
     return true;
 }
@@ -1586,67 +1547,32 @@ static bool retire_res(
     if (!res) return true;
     bool in_open = (batch_id != 0uLL && g->upload_state == UPLOAD_RECORDING &&
                     batch_id == g->upload_batch_id);
-    if (g->device_lost) {
-        if (reserve_retired_res(g, 1u)) {
-            g->retired_res[g->retired_res_len++] =
-                (RetiredRes){ .res = res, .fence = FENCE_PENDING };
-            return true;
-        }
-        if (wait_gpu_idle(g) || device_is_removed(g)) { COM_RELEASE(res); return true; }
-        return false;
-    }
     uint64_t need = upload_fence > draw_fence ? upload_fence : draw_fence;
-    if (!in_open) {
-        uint64_t done = completed_fence(g);
-        if (device_is_removed(g) || (need != FENCE_PENDING && (need == 0uLL || done >= need))) {
-            COM_RELEASE(res);
-            return true;
-        }
+    if (!g->device_lost && !in_open && (device_is_removed(g) || fence_done(g, need))) {
+        COM_RELEASE(res);
+        return true;
     }
-    uint64_t tag = in_open ? FENCE_PENDING : need;
+    uint64_t tag = (g->device_lost || in_open) ? FENCE_PENDING : need;
     if (reserve_retired_res(g, 1u)) {
         g->retired_res[g->retired_res_len++] = (RetiredRes){ .res = res, .fence = tag };
         return true;
     }
     // Host OOM while growing retire list: only release once the owning work is known idle.
-    bool safe = false;
-    if (in_open) {
-        if (flush_uploads(g)) {
-            uint32_t prev_ui = (g->upload_ix + UPLOAD_ALLOC_COUNT - 1u) % UPLOAD_ALLOC_COUNT;
-            safe = wait_fence_value(g, g->upload_fence[prev_ui]);
-        } else {
-            safe = wait_gpu_idle(g);
-        }
-    } else if (need == FENCE_PENDING) {
-        safe = wait_gpu_idle(g);
-    } else {
-        safe = wait_fence_value(g, need);
-    }
+    bool safe = (in_open && !g->device_lost && flush_uploads(g))
+        ? wait_fence_value(g, last_upload_fence(g))
+        : (tag == FENCE_PENDING ? wait_gpu_idle(g) : wait_fence_value(g, tag));
     reap_retired(g);
-    if (safe || device_is_removed(g)) {
-        COM_RELEASE(res);
-        return true;
-    }
+    if (safe || device_is_removed(g)) { COM_RELEASE(res); return true; }
     g->device_lost = true;
     return false;
 }
 
 static void retire_srv(UiGpu *g, uint32_t slot, uint64_t draw_fence) {
     if (slot < SRV_SLOT_TEX_POOL || g->device_lost) return;
-    uint64_t done = completed_fence(g);
-    if (draw_fence != FENCE_PENDING && (draw_fence == 0uLL || done >= draw_fence)) {
+    if (fence_done(g, draw_fence)) {
         free_srv_slot_now(g, slot);
-        return;
-    }
-    if (reserve_retired_srv(g, 1u)) {
+    } else if (g->retired_srv_len < SRV_TEX_POOL_CAP) {
         g->retired_srv[g->retired_srv_len++] = (RetiredSrv){ .slot = slot, .fence = draw_fence };
-        return;
-    }
-    if (wait_fence_value(g, draw_fence)) {
-        reap_retired(g);
-        free_srv_slot_now(g, slot);
-    } else {
-        g->device_lost = true;
     }
 }
 
@@ -1660,10 +1586,7 @@ static uint32_t alloc_srv_slot(UiGpu *g) {
         }
         if (oldest == UINT64_MAX) return 0u;
         size_t before = g->retired_srv_len;
-        if (!wait_fence_value(g, oldest)) {
-            g->device_lost = true;
-            return 0u;
-        }
+        if (!wait_fence_value(g, oldest)) { g->device_lost = true; return 0u; }
         reap_retired(g);
         if (g->srv_free_len == 0u && g->retired_srv_len >= before) return 0u;
     }
@@ -1676,56 +1599,37 @@ static bool ensure_upload_cmd_open(UiGpu *g) {
     if (!g->upload_allocs[ui] || !g->upload_cmd || g->device_lost) return false;
     reap_retired(g);
     if (g->upload_fence[ui] != 0uLL) {
-        if (!wait_fence_value(g, g->upload_fence[ui])) {
-            g->device_lost = true;
-            return false;
-        }
+        if (!wait_fence_value(g, g->upload_fence[ui])) { g->device_lost = true; return false; }
         reap_retired(g);
-        if (g->device_lost || device_is_removed(g)) {
-            g->device_lost = true;
-            return false;
-        }
+        if (g->device_lost || device_is_removed(g)) { g->device_lost = true; return false; }
     }
-    if (FAILED(ID3D12CommandAllocator_Reset(g->upload_allocs[ui]))) return false;
-    if (FAILED(ID3D12GraphicsCommandList_Reset(g->upload_cmd, g->upload_allocs[ui], NULL))) {
+    if (FAILED(ID3D12CommandAllocator_Reset(g->upload_allocs[ui])) ||
+        FAILED(ID3D12GraphicsCommandList_Reset(g->upload_cmd, g->upload_allocs[ui], NULL))) {
         return false;
     }
     g->upload_state = UPLOAD_RECORDING;
-    g->upload_batch_id++;
-    if (g->upload_batch_id == 0uLL) g->upload_batch_id = 1uLL;
+    if (++g->upload_batch_id == 0uLL) g->upload_batch_id = 1uLL;
     g->upload_pending_bytes = 0uLL;
     g->upload_pending_ops = 0u;
     return true;
 }
 
-static ID3D12Resource *create_upload_tex_or_retry(
-    UiGpu *g, uint32_t w, uint32_t h, DXGI_FORMAT fmt
+static ID3D12Resource *create_upload_res(
+    UiGpu *g, uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint64_t stage_bytes
 ) {
-    ID3D12Resource *tex = create_tex2d(
-        g->shared->device, w, h, fmt, D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_COPY_DEST, NULL
-    );
-    if (!tex && !g->device_lost && has_inflight_work(g) &&
-        drain_uploads_and_reap(g) && !device_is_removed(g)) {
-        tex = create_tex2d(
-            g->shared->device, w, h, fmt, D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_COPY_DEST, NULL
-        );
+    for (int attempt = 0; attempt < 2; attempt++) {
+        ID3D12Resource *r = stage_bytes
+            ? create_buffer(g->shared->device, D3D12_HEAP_TYPE_UPLOAD, stage_bytes,
+                            D3D12_RESOURCE_STATE_GENERIC_READ)
+            : create_tex2d(g->shared->device, w, h, fmt, D3D12_RESOURCE_FLAG_NONE,
+                           D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+        if (r || attempt == 1 || g->device_lost) return r;
+        uint64_t done = completed_fence(g);
+        bool inflight = g->retired_res_len > 0u || g->retired_srv_len > 0u ||
+            g->upload_state == UPLOAD_RECORDING || (done != UINT64_MAX && done < g->fence_next);
+        if (!inflight || !drain_uploads_and_reap(g) || device_is_removed(g)) return NULL;
     }
-    return tex;
-}
-
-static ID3D12Resource *create_upload_stage_or_retry(UiGpu *g, uint64_t bytes) {
-    ID3D12Resource *stage = create_buffer(
-        g->shared->device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ
-    );
-    if (!stage && !g->device_lost && has_inflight_work(g) &&
-        drain_uploads_and_reap(g) && !device_is_removed(g)) {
-        stage = create_buffer(
-            g->shared->device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ
-        );
-    }
-    return stage;
+    return NULL;
 }
 
 // Accounts for 64 KiB-aligned staging buffer plus driver-reported texture footprint.
@@ -1764,16 +1668,11 @@ static bool upload_rgba_to_tex(
     uint64_t stage_bytes = pitch * (uint64_t)h;
     uint64_t est_bytes = upload_commit_bytes(g->shared->device, w, h, tex_fmt, stage_bytes);
 
-    if (g->upload_state == UPLOAD_RECORDING &&
-        (g->upload_pending_ops >= UPLOAD_FLUSH_OPS ||
-         g->upload_pending_bytes >= UPLOAD_FLUSH_BYTES ||
-         (UPLOAD_FLUSH_BYTES - g->upload_pending_bytes) < est_bytes)) {
-        if (!flush_uploads(g)) return false;
-    }
+    if (upload_batch_full(g, est_bytes) && !flush_uploads(g)) return false;
 
-    ID3D12Resource *tex = create_upload_tex_or_retry(g, w, h, tex_fmt);
+    ID3D12Resource *tex = create_upload_res(g, w, h, tex_fmt, 0uLL);
     if (!tex) return false;
-    ID3D12Resource *stage = create_upload_stage_or_retry(g, stage_bytes);
+    ID3D12Resource *stage = create_upload_res(g, 0u, 0u, DXGI_FORMAT_UNKNOWN, stage_bytes);
     if (!stage) {
         COM_RELEASE(tex);
         return false;
@@ -1792,14 +1691,9 @@ static bool upload_rgba_to_tex(
     }
     ID3D12Resource_Unmap(stage, 0u, NULL);
 
-    if (!reserve_retired_res(g, 1u + extra_retire)) {
-        if (!drain_uploads_and_reap(g) || !reserve_retired_res(g, 1u + extra_retire)) {
-            COM_RELEASE(stage);
-            COM_RELEASE(tex);
-            return false;
-        }
-    }
-    if (!ensure_upload_cmd_open(g)) {
+    bool reserved = reserve_retired_res(g, 1u + extra_retire) ||
+        (drain_uploads_and_reap(g) && reserve_retired_res(g, 1u + extra_retire));
+    if (!reserved || !ensure_upload_cmd_open(g)) {
         COM_RELEASE(stage);
         COM_RELEASE(tex);
         return false;
@@ -1825,16 +1719,12 @@ static bool upload_rgba_to_tex(
         },
     };
     ID3D12GraphicsCommandList_CopyTextureRegion(
-        g->upload_cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL
-    );
-    barrier_transition(
-        g->upload_cmd, tex, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-    );
+        g->upload_cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
+    barrier_transition(g->upload_cmd, tex, D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     g->retired_res[g->retired_res_len++] = (RetiredRes){ .res = stage, .fence = FENCE_PENDING };
     g->upload_pending_bytes = (est_bytes > UINT64_MAX - g->upload_pending_bytes)
-        ? UINT64_MAX
-        : (g->upload_pending_bytes + est_bytes);
+        ? UINT64_MAX : (g->upload_pending_bytes + est_bytes);
     g->upload_pending_ops++;
     *out_tex = tex;
     if (out_batch_id) *out_batch_id = g->upload_batch_id;
@@ -1845,63 +1735,41 @@ static bool upload_and_bind_slot(
     UiGpu *g, TexSlot *slot, const uint8_t *pixels,
     uint32_t w, uint32_t h, uint32_t row_bytes, DXGI_FORMAT fmt
 ) {
-    if (!g || g->device_lost || device_is_removed(g) || !g->srv_heap || !g->fence) {
-        return false;
-    }
+    if (!g || g->device_lost || device_is_removed(g) || !g->srv_heap || !g->fence) return false;
     reap_retired(g);
-    uint64_t done = completed_fence(g);
-    bool reuse_srv = (slot->tex != NULL && slot->srv_slot >= SRV_SLOT_TEX_POOL &&
-                      (slot->draw_fence == 0uLL || done >= slot->draw_fence));
+    bool reuse_srv = slot->tex != NULL && slot->srv_slot >= SRV_SLOT_TEX_POOL &&
+                     fence_done(g, slot->draw_fence);
     uint32_t new_srv = reuse_srv ? slot->srv_slot : alloc_srv_slot(g);
     if (new_srv == 0u) return false;
-    if (!reuse_srv && slot->srv_slot >= SRV_SLOT_TEX_POOL && !reserve_retired_srv(g, 1u)) {
-        free_srv_slot_now(g, new_srv);
-        return false;
-    }
 
     ID3D12Resource *tex = NULL;
-    uint64_t batch_id = 0uLL;
+    uint64_t batch_id = 0uLL, upload_fence = 0uLL;
     if (!upload_rgba_to_tex(g, pixels, w, h, row_bytes, fmt, 1u, &tex, &batch_id)) {
         if (!reuse_srv) free_srv_slot_now(g, new_srv);
         return false;
     }
-
-    uint64_t upload_fence = 0uLL;
-    if (g->upload_state == UPLOAD_RECORDING &&
-        (g->upload_pending_bytes >= UPLOAD_FLUSH_BYTES ||
-         g->upload_pending_ops >= UPLOAD_FLUSH_OPS)) {
+    if (upload_batch_full(g, 0uLL)) {
         if (!flush_uploads(g)) {
             // Capacity for 1 extra entry was reserved by upload_rgba_to_tex above.
             (void)retire_res(g, tex, batch_id, 0uLL, 0uLL);
             if (!reuse_srv) free_srv_slot_now(g, new_srv);
             return false;
         }
-        uint32_t prev_ui = (g->upload_ix + UPLOAD_ALLOC_COUNT - 1u) % UPLOAD_ALLOC_COUNT;
-        upload_fence = g->upload_fence[prev_ui];
+        upload_fence = last_upload_fence(g);
         batch_id = 0uLL;
     }
 
     TexSlot old = *slot;
     *slot = (TexSlot){
-        .tex = tex,
-        .shadow = old.shadow,
-        .shadow_bytes = old.shadow_bytes,
-        .w = w,
-        .h = h,
-        .srv_slot = new_srv,
-        .upload_batch_id = batch_id,
-        .upload_fence = upload_fence,
-        .draw_fence = 0uLL,
-        .premul = false,
+        .tex = tex, .shadow = old.shadow, .shadow_bytes = old.shadow_bytes,
+        .w = w, .h = h, .srv_slot = new_srv,
+        .upload_batch_id = batch_id, .upload_fence = upload_fence,
     };
     write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, new_srv));
-    if (old.tex) {
-        // Capacity for 1 extra entry was reserved by upload_rgba_to_tex above.
+    // Capacity for 1 extra entry was reserved by upload_rgba_to_tex above.
+    if (old.tex)
         (void)retire_res(g, old.tex, old.upload_batch_id, old.upload_fence, old.draw_fence);
-    }
-    if (!reuse_srv && old.srv_slot >= SRV_SLOT_TEX_POOL) {
-        retire_srv(g, old.srv_slot, old.draw_fence);
-    }
+    if (!reuse_srv) retire_srv(g, old.srv_slot, old.draw_fence);
     return true;
 }
 
@@ -1918,9 +1786,7 @@ static void release_tex_slot(UiGpu *g, TexSlot *slot) {
         slot->draw_fence = FENCE_PENDING;
         return;
     }
-    if (old.srv_slot >= SRV_SLOT_TEX_POOL) {
-        retire_srv(g, old.srv_slot, old.draw_fence);
-    }
+    retire_srv(g, old.srv_slot, old.draw_fence);
 }
 
 // Returns false without releasing live GPU objects when draining fails on a live device.
@@ -1959,17 +1825,11 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     for (uint32_t i = 0u; i < UPLOAD_ALLOC_COUNT; i++) COM_RELEASE(g->upload_allocs[i]);
     memset(g->upload_fence, 0, sizeof(g->upload_fence));
     g->upload_ix = 0u;
-    for (size_t i = 0u; i < g->retired_res_len; i++) {
-        COM_RELEASE(g->retired_res[i].res);
-    }
+    for (size_t i = 0u; i < g->retired_res_len; i++) COM_RELEASE(g->retired_res[i].res);
     free(g->retired_res);
     g->retired_res = NULL;
-    g->retired_res_len = 0u;
-    g->retired_res_cap = 0u;
-    free(g->retired_srv);
-    g->retired_srv = NULL;
+    g->retired_res_len = g->retired_res_cap = 0u;
     g->retired_srv_len = 0u;
-    g->retired_srv_cap = 0u;
     g->srv_free_len = 0u;
     drop_targets(g);
     release_swapchain(g);
@@ -2131,25 +1991,17 @@ static bool create_gpu_objects(UiGpu *g) {
     }
     (void)ID3D12GraphicsCommandList_Close(g->cmd);
 
-    memset(g->upload_fence, 0, sizeof(g->upload_fence));
-    g->upload_ix = 0u;
-    g->upload_state = UPLOAD_IDLE;
-    g->upload_batch_id = 0uLL;
-    g->upload_pending_bytes = 0uLL;
-    g->upload_pending_ops = 0u;
+    // Upload ring counters/fences start zeroed (calloc or release_gpu_objects).
     for (uint32_t i = 0u; i < UPLOAD_ALLOC_COUNT; i++) {
-        HRESULT uhr = ID3D12Device_CreateCommandAllocator(
+        if (FAILED(ID3D12Device_CreateCommandAllocator(
             dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
             &IID_ID3D12CommandAllocator, (void **)&g->upload_allocs[i]
-        );
-        if (FAILED(uhr)) return false;
+        ))) return false;
     }
     if (FAILED(ID3D12Device_CreateCommandList(
         dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g->upload_allocs[0], NULL,
         &IID_ID3D12GraphicsCommandList, (void **)&g->upload_cmd
-    ))) {
-        return false;
-    }
+    ))) return false;
     (void)ID3D12GraphicsCommandList_Close(g->upload_cmd);
     for (uint32_t i = 0u; i < SRV_TEX_POOL_CAP; i++) {
         g->srv_free[i] = SRV_SLOT_TEX_POOL + (SRV_TEX_POOL_CAP - 1u - i);
@@ -2193,11 +2045,10 @@ static bool create_gpu_objects(UiGpu *g) {
 
     // 5. Dummy 1x1 transparent RGBA8 texture (bound when no image slot is selected).
     static const uint8_t zero_px[4] = { 0u, 0u, 0u, 0u };
-    uint64_t dummy_batch = 0uLL;
     bool prev_lost = g->device_lost;
     g->device_lost = false;
     if (!upload_rgba_to_tex(
-        g, zero_px, 1u, 1u, 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0u, &g->dummy_tex, &dummy_batch
+        g, zero_px, 1u, 1u, 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0u, &g->dummy_tex, NULL
     )) {
         g->device_lost = prev_lost;
         return false;
@@ -2207,21 +2058,14 @@ static bool create_gpu_objects(UiGpu *g) {
     // SRV_SLOT_ATLAS_CT is never bound while atlas_ct_tex == NULL (encode_scene_pass binds
     // SRV_SLOT_DUMMY instead), so lazily writing it later cannot race in-flight command lists.
     write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_ATLAS_CT));
-    if (!flush_uploads(g)) {
-        g->device_lost = true;
-        return false;
-    }
-    uint32_t dummy_ui = (g->upload_ix + UPLOAD_ALLOC_COUNT - 1u) % UPLOAD_ALLOC_COUNT;
-    uint64_t dummy_sig = g->upload_fence[dummy_ui];
+    if (!flush_uploads(g)) { g->device_lost = true; return false; }
+    uint64_t dummy_sig = last_upload_fence(g);
     g->device_lost = prev_lost;
 
     bool cfg_ok = configure_targets(g);
     bool waited = wait_fence_value(g, dummy_sig);
     reap_retired(g);
-    if (!waited) {
-        g->device_lost = true;
-        return false;
-    }
+    if (!waited) { g->device_lost = true; return false; }
     return cfg_ok;
 }
 
@@ -2316,21 +2160,10 @@ void ui_gpu_destroy(UiGpu *g) {
     } else {
         // Live device failed to drain: free CPU-only metadata and keep live
         // D3D12 COM references (and the shared queue) alive rather than risking GPU UAF.
-        for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
-            free(g->images[i].shadow);
-            g->images[i].shadow = NULL;
-            g->images[i].shadow_bytes = 0u;
-        }
-        g->image_shadow_total = 0uLL;
+        for (uint32_t i = 0u; i < MAX_IMAGES; i++) free(g->images[i].shadow);
         shader_blobs_release(&g->override_blobs);
         free(g->retired_res);
-        g->retired_res = NULL;
-        free(g->retired_srv);
-        g->retired_srv = NULL;
-        if (g->frame_waitable) {
-            CloseHandle(g->frame_waitable);
-            g->frame_waitable = NULL;
-        }
+        if (g->frame_waitable) CloseHandle(g->frame_waitable);
     }
     if (g->fence_ev) {
         CloseHandle(g->fence_ev);
@@ -4386,11 +4219,8 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     }
 
     TexSlot *ts = &g->images[slot - 1u];
-    if (!upload_and_bind_slot(
-        g, ts, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-    )) {
+    if (!upload_and_bind_slot(g, ts, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         return 0u;
-    }
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
@@ -4427,17 +4257,14 @@ bool ui_gpu_upload_external_pixels(
     const uint8_t *pixels, uint64_t pixels_len,
     uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
 ) {
-    if (!g || slot == 0u || slot > UI_MAX_EXTERNAL || !pixels || w == 0u || h == 0u ||
-        w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+    if (!g || slot == 0u || slot > UI_MAX_EXTERNAL || !pixels || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
         return false;
     }
     uint32_t rb = row_bytes >= w * 4u ? row_bytes : w * 4u;
     uint64_t min_len = (uint64_t)(h - 1u) * (uint64_t)rb + (uint64_t)w * 4uLL;
     if (min_len > pixels_len) return false;
     if (!check_device_ok(g)) return false;
-    DXGI_FORMAT fmt = (order == PixelOrder_Bgra8)
-        ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-        : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     return upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt);
 }
 
