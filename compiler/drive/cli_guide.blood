@@ -166,7 +166,8 @@ priv const GUIDE_STD_TITLE: str = "Blood Std"
 priv const GUIDE_STD_SUMMARY: str = "Compact typed everyday std signature card"
 // Mirrors `apps/bdev/skill/guide.blood` (`GUIDE_TOPICS_MAX_BYTES = 65_536`,
 // `GUIDE_TOTAL_CAP = 80_000 <= GUIDE_CARD_MAX_BYTES`). `apps/bdev` builds in a standalone minimal
-// workspace (`std`, `pkg/binfmt`, `pkg/tar`) and shares no guide-owning package with `compiler/`.
+// workspace (`std`, `pkg/binfmt`, `pkg/tar`; see `.github/actions/build-bdev/action.yml`) and
+// shares no guide-owning package with `compiler/`.
 priv const GUIDE_TOPICS_MAX_BYTES: u64 = 65_536u64
 priv const GUIDE_CARD_MAX_BYTES: u64 = 131_072u64
 priv const GUIDE_MARKER_MAX_BYTES: u64 = 262_144u64
@@ -230,7 +231,7 @@ priv fn guide_parse_topics(raw: str, label: str) -> Result<Vec<GuideTopicInfo>, 
         return .Err("invalid guide registry `$label/topics.tsv`: contains CR or NUL")
     }
     let out: Vec<GuideTopicInfo> = []
-    let seen: Set<str> = Set.new<str>()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     let lineno: u64 = 0u64
     for line in raw.split("\n") {
         lineno += 1u64
@@ -240,22 +241,13 @@ priv fn guide_parse_topics(raw: str, label: str) -> Result<Vec<GuideTopicInfo>, 
             return .Err("invalid guide registry `$label/topics.tsv:$lineno`: expected 4 tab-separated fields")
         }
         let id = fields[0].clone()
-        let max_raw = fields[1].clone()
         let title = fields[2].clone()
         let summary = fields[3].clone()
         if !guide_valid_topic_id(id) || seen.contains(id) {
             return .Err("invalid guide registry `$label/topics.tsv:$lineno`: invalid or duplicate topic id")
         }
-        let digits_only = max_raw.len() > 0u64
-        for i in 0u64..max_raw.len() {
-            if !std.text.is_ascii_digit(max_raw.byte(i)) { digits_only = false }
-        }
-        let max_ok: bool = digits_only && (try { std.num.parse_u64(max_raw)? > 0u64 } catch {
-            std.Malformed { .. } => false
-            std.Overflow { .. } => false
-        })
-        if !max_ok || title.len() == 0u64 || summary.len() == 0u64 {
-            return .Err("invalid guide registry `$label/topics.tsv:$lineno`: invalid size limit, title, or summary")
+        if title.len() == 0u64 || summary.len() == 0u64 {
+            return .Err("invalid guide registry `$label/topics.tsv:$lineno`: empty title or summary")
         }
         let _ = seen.insert(id.clone())
         out.push(GuideTopicInfo { id, title, summary })

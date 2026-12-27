@@ -1030,20 +1030,73 @@ reject_stage_output_collisions() {
     done
 }
 
+# Print "dev:ino" for an existing directory (GNU/MSYS stat -c or BSD/macOS stat -f).
+# Fails closed when stat fails or reports a missing/zero inode.
+stage_dir_id() {
+    _sdi_p=$1
+    if _sdi_out=$(stat -L -c '%d:%i' -- "$_sdi_p" 2>/dev/null); then
+        :
+    elif _sdi_out=$(stat -L -f '%d:%i' -- "$_sdi_p" 2>/dev/null); then
+        :
+    else
+        return 1
+    fi
+    case $_sdi_out in
+        [0-9]*:[1-9]|[0-9]*:[1-9][0-9]*)
+            case $_sdi_out in
+                *:*:*|*[!0-9:]*) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$_sdi_out"
+}
+
+# Return 0 if $1 (when an existing directory) or any existing ancestor has file id $2,
+# 1 if none match, or 2 if an existing directory cannot be inspected (fail closed).
+stage_has_ancestor_id() {
+    _shai_cur=$1
+    _shai_want=$2
+    while :; do
+        if [ -d "$_shai_cur" ]; then
+            _shai_id=$(stage_dir_id "$_shai_cur") || return 2
+            [ "$_shai_id" != "$_shai_want" ] || return 0
+        fi
+        case $_shai_cur in
+            /|''|[A-Za-z]:|[A-Za-z]:/) return 1 ;;
+        esac
+        _shai_next=$(dirname -- "$_shai_cur") || return 2
+        [ "$_shai_next" != "$_shai_cur" ] || return 1
+        _shai_cur=$_shai_next
+    done
+}
+
 reject_stage_source_collisions() {
     _rssc_base=${1%/}
     _rssc_root=$2
     _rssc_cwd=$3
-    _rssc_label=$4
+    _rssc_raw=$4
+    case $_rssc_raw in
+        /*|[A-Za-z]:[\\/]*) _rssc_abs=$_rssc_raw ;;
+        *) _rssc_abs="$_rssc_cwd/$_rssc_raw" ;;
+    esac
+    _rssc_abs_ns=${_rssc_abs%/}
     _rssc_root_cmp=$(stage_cmp_path "$_rssc_root" "$_rssc_cwd") || die "cannot normalize root path"
     _rssc_root_ns=${_rssc_root_cmp%/}
     for _rssc_rel in docs/guide skills/blood releases/migrations; do
         _rssc_src="$_rssc_root_ns/$_rssc_rel"
+        _rssc_src_path="$_rssc_root/$_rssc_rel"
         _rssc_src_phys=
-        if [ -d "$_rssc_root/$_rssc_rel" ]; then
-            _rssc_real=$(cd_phys "$_rssc_root/$_rssc_rel") || die "cannot resolve source directory: $_rssc_root/$_rssc_rel"
-            _rssc_src_phys=$(stage_cmp_path "$_rssc_real" "$_rssc_cwd") || die "cannot normalize source directory: $_rssc_root/$_rssc_rel"
+        _rssc_src_id=
+        if [ -d "$_rssc_src_path" ]; then
+            _rssc_real=$(cd_phys "$_rssc_src_path") || die "cannot resolve source directory: $_rssc_src_path"
+            _rssc_src_phys=$(stage_cmp_path "$_rssc_real" "$_rssc_cwd") || die "cannot normalize source directory: $_rssc_src_path"
             _rssc_src_phys=${_rssc_src_phys%/}
+            _rssc_src_id=$(stage_dir_id "$_rssc_real") || die "cannot inspect source directory: $_rssc_src_path"
+            _rssc_rc=0
+            stage_has_ancestor_id "${_rssc_abs_ns:-/}" "$_rssc_src_id" || _rssc_rc=$?
+            [ "$_rssc_rc" -ne 0 ] || die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw"
+            [ "$_rssc_rc" -eq 1 ] || die "cannot inspect share-out directory: $_rssc_raw"
         fi
         for _rssc_sub in skill migrations guide; do
             _rssc_out="$_rssc_base/$_rssc_sub"
@@ -1051,13 +1104,21 @@ reject_stage_source_collisions() {
                 [ -n "$_rssc_cand" ] || continue
                 case $_rssc_out in
                     "$_rssc_cand"|"$_rssc_cand/"*)
-                        die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_label" ;;
+                        die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw" ;;
                 esac
                 case $_rssc_cand in
                     "$_rssc_out/"*)
-                        die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_label" ;;
+                        die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw" ;;
                 esac
             done
+            _rssc_out_path="$_rssc_abs_ns/$_rssc_sub"
+            if [ -n "$_rssc_src_id" ] && [ -d "$_rssc_out_path" ]; then
+                _rssc_out_id=$(stage_dir_id "$_rssc_out_path") || die "cannot inspect share-out directory: $_rssc_out_path"
+                _rssc_rc=0
+                stage_has_ancestor_id "$_rssc_real" "$_rssc_out_id" || _rssc_rc=$?
+                [ "$_rssc_rc" -ne 0 ] || die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw"
+                [ "$_rssc_rc" -eq 1 ] || die "cannot inspect source directory: $_rssc_src_path"
+            fi
         done
     done
 }
@@ -1265,7 +1326,7 @@ mode_stage() {
 
     _share_phys=$(stage_cmp_path "$share_out" "$_cwd_phys") || die "cannot normalize share-out path"
     reject_stage_output_collisions "$_share_phys" "$_cwd_phys" "$_readme_out" "$_upgrade_out" "$_diff_out" "$_sigs_tar_out"
-    reject_stage_source_collisions "$_share_phys" "$_root" "$_cwd_phys" "$_share_raw"
+    reject_stage_source_collisions "$_share_phys" "$_root" "$_cwd_phys" "$share_out"
 
     make_work
     rm -rf -- "$share_out/skill" "$share_out/migrations" "$share_out/guide" || die "cannot clear share-out"

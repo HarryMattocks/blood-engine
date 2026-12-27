@@ -20,7 +20,8 @@ pub const GUIDE_TOPICS_REL: str = "docs/guide/topics.tsv"
 pub const GUIDE_TOTAL_CAP: u64 = 80000u64
 
 /// Hard ceiling on `docs/guide/topics.tsv` bytes, matching `compiler/drive/cli_guide.blood`
-/// (`apps/bdev` builds in a standalone minimal workspace without `compiler/`).
+/// (`apps/bdev` builds in a standalone minimal workspace without `compiler/`; see
+/// `.github/actions/build-bdev/action.yml`).
 priv const GUIDE_TOPICS_MAX_BYTES: u64 = 65_536u64
 
 /// One validated, include-expanded guide topic card.
@@ -1644,26 +1645,12 @@ priv fn guide_validate_doc(root: str, id: str, max_bytes: u64, rows: [GuideRow],
     guide_scan_doc(root, id, rows, excluded, mut reported, text, mut errs)
 }
 
-/// Parse a positive ASCII-digit-only `u64` `max_bytes` column (no leading `+`, no overflow).
-priv fn guide_parse_max_bytes(raw: str) -> Option<u64> {
-    if raw.len() == 0u64 { return .None }
-    for i in 0u64..raw.len() {
-        if !std.text.is_ascii_digit(raw.byte(i)) { return .None }
-    }
-    try {
-        let v: u64 = std.num.parse_u64(raw)?
-        if v == 0u64 { .None } else { .Some(v) }
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
-    }
-}
 
 /// Parse and validate `topics.tsv` rows, appending `${label}:${line}: ...` diagnostics to `errs`.
 /// Shared by `gen-guide` and `kaizen` check 18 (`docs_drift.blood`).
 priv fn guide_parse_topics(raw: str, label: str, mut errs: Vec<str>) -> Vec<GuideRow> {
     let rows: Vec<GuideRow> = []
-    let seen: Set<str> = Set.new<str>()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     let lineno: u64 = 0u64
     for raw_line in kaizen_raw_lines(raw) {
         lineno += 1u64
@@ -1693,14 +1680,13 @@ priv fn guide_parse_topics(raw: str, label: str, mut errs: Vec<str>) -> Vec<Guid
             guide_push_err(mut errs, "${label}:${lineno}: duplicate topic id '${esc_id}'")
             bad = true
         }
-        let max_bytes: u64 = match guide_parse_max_bytes(max_raw) {
-            .Some(v) => v,
-            .None => {
-                let esc_cap: str = bdev_escape_path(max_raw)
-                guide_push_err(mut errs, "${label}:${lineno}: invalid max_bytes '${esc_cap}'")
-                bad = true
-                0u64
-            },
+        let max_bytes: u64 = if ci_parse_u64(max_raw) is .Ok(v) && v > 0u64 {
+            v
+        } else {
+            let esc_cap: str = bdev_escape_path(max_raw)
+            guide_push_err(mut errs, "${label}:${lineno}: invalid max_bytes '${esc_cap}'")
+            bad = true
+            0u64
         }
         if title.len() == 0u64 || summary.len() == 0u64 {
             guide_push_err(mut errs, "${label}:${lineno}: empty title or summary for '${esc_id}'")
@@ -1945,110 +1931,31 @@ priv fn guide_is_expected_leaf(cards: [GuideCard], name: str) -> bool {
 @derive(Copy, Eq)
 priv enum GuideFileStatus { Match, Drift, Failed }
 
-/// Strip trailing `/` or `\` separators (preserving `/` and `C:/`) so `lstat` inspects a
-/// symlinked `--out` directory itself instead of traversing through it.
-priv fn guide_trim_out_dir(dir: str) -> str {
-    let end: u64 = dir.len()
-    while end > 1u64 {
-        let c: u8 = dir.byte(end - 1u64)
-        let win: bool = std.os.target() is .Windows
-        if c != '/' && !(win && c == '\\') { break }
-        if win && end == 3u64 && dir.byte(1u64) == ':' { break }
-        end -= 1u64
-    }
-    dir[0u64..end].clone()
-}
-
-/// Normalize a resolved path for source/output alias checks (forward slashes on Windows;
-/// ASCII lowercase on macOS and Windows).
-priv fn guide_cmp_path(path: str) -> str {
-    let win: bool = std.os.target() is .Windows
-    let s: str = if win { path.replace("\\", "/") } else { path.clone() }
-    let trimmed: str = guide_trim_out_dir(s)
-    if win || (std.os.target() is .MacOs) { std.text.ascii_lower_str(trimmed) } else { trimmed }
-}
-
-priv fn guide_path_in_or_eq(cand: str, base: str) -> bool {
-    if cand == base { return true }
-    let prefix: str = if base.ends_with("/") { base.clone() } else { "${base}/" }
-    cand.starts_with(prefix)
-}
-
-priv fn guide_same_file_id(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
-    if a is .Some(x) && b is .Some(y) { x == y } else { false }
-}
-
-/// Split a trimmed path into `(parent, leaf)` at its last separator, preserving `.` and `..`.
-priv fn guide_split_last_sep(path: str) -> Option<(str, str)> {
-    let win: bool = std.os.target() is .Windows
-    let p: str = guide_trim_out_dir(path)
-    if p == "/" || (win && p.len() == 3u64 && p.byte(1u64) == ':') { return .None }
-    let i: u64 = p.len()
-    while i > 0u64 {
-        i -= 1u64
-        let c: u8 = p.byte(i)
-        if c == '/' || (win && c == '\\') {
-            let parent: str = if i == 0u64 {
-                "/"
-            } else if win && i == 2u64 && p.byte(1u64) == ':' {
-                p[0u64..3u64].clone()
-            } else {
-                p[0u64..i].clone()
-            }
-            return .Some((parent, p[i + 1u64..p.len()].clone()))
-        }
-    }
-    .Some((".", p))
-}
-
-/// Return `true` when `dir` (existing or not yet created) is safe to stage into without aliasing
-/// or landing inside `src_cmp` / `src_id`; prints a diagnostic and returns `false` otherwise.
+/// Return `true` when `dir` (existing or with missing trailing components) does not alias or land
+/// inside `src_real` / `src_id`, reusing `bootstrap_path_same_or_under` and
+/// `bootstrap_ancestor_ids` (fails closed on missing file id or missing segment before `..`).
 priv fn guide_check_out_not_source(
-    src_cmp: str,
-    src_id: Option<std.sys.FileId>,
+    src_real: str,
+    src_id: std.sys.FileId,
     dir: str,
+    flavor: std.path.PathFlavor,
     label: str,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    let cur: str = dir.clone()
-    let tail: Vec<str> = []
-    let resolved_base: str = ""
-    loop {
-        match (try std.sys.Fs.resolve(cur)) {
-            .Ok(real) => {
-                resolved_base = real
-                break
-            },
-            .Err(err) => {
-                if !(err.kind is std.sys.IoKind.NotFound) {
-                    std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: ${err.kind}"))
-                    return false
-                }
-                let .Some((parent, leaf)) = guide_split_last_sep(cur) else {
-                    std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: ${err.kind}"))
-                    return false
-                }
-                if parent == cur {
-                    std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: ${err.kind}"))
-                    return false
-                }
-                tail.push(leaf)
-                cur = parent
-            },
-        }
+    let out_real: str = match (try std.sys.Fs.resolve(dir)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: ${err.kind}"))
+            return false
+        },
     }
-    if kz_lstat(resolved_base) is .Ok(.Some(st)) && guide_same_file_id(src_id, st.file_id()) {
-        std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: refusing --out overlapping ${GUIDE_DIR_REL}"))
-        return false
+    let out_anc: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(out_real, flavor) {
+        .Ok(ids) => ids,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: ${msg}"))
+            return false
+        },
     }
-    let full: str = resolved_base
-    let k: u64 = tail.len()
-    while k > 0u64 {
-        k -= 1u64
-        let has_sep: bool = full.ends_with("/") || ((std.os.target() is .Windows) && full.ends_with("\\"))
-        full = if has_sep { "${full}${tail[k]}" } else { "${full}/${tail[k]}" }
-    }
-    let cand: str = guide_cmp_path(std.path.normalize(full))
-    if guide_path_in_or_eq(cand, src_cmp) {
+    if bootstrap_path_same_or_under(src_real, out_real, flavor) || out_anc.contains(src_id) {
         std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${label}: refusing --out overlapping ${GUIDE_DIR_REL}"))
         return false
     }
@@ -2116,6 +2023,7 @@ priv fn guide_write_dir(root: str, out_dir: str, set: GuideSet) -> u8 needs { st
         std.sys.Stdio.eprintln("gen-guide: --out directory must not be empty")
         return 2u8
     }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
     let src_dir: str = "${root}/${GUIDE_DIR_REL}"
     let src_real: str = match (try std.sys.Fs.resolve(src_dir)) {
         .Ok(p) => p,
@@ -2124,33 +2032,38 @@ priv fn guide_write_dir(root: str, out_dir: str, set: GuideSet) -> u8 needs { st
             return 2u8
         },
     }
-    let src_id: Option<std.sys.FileId> = match kz_lstat(src_real) {
-        .Ok(.Some(st)) => st.file_id(),
-        .Ok(.None) => .None,
-        .Err(kind) => {
-            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${src_dir}: ${kind}"))
+    let src_st: std.sys.Stat = match bootstrap_require_kind(src_real, std.sys.FileKind.Dir, "guide source directory") {
+        .Ok(st) => st,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${msg}"))
             return 2u8
         },
     }
-    let src_cmp: str = guide_cmp_path(src_real)
-    let dir: str = guide_trim_out_dir(out_dir)
+    let src_id: std.sys.FileId = match bootstrap_require_file_id(src_st, src_real) {
+        .Ok(id) => id,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${msg}"))
+            return 2u8
+        },
+    }
+    let dir: str = std.path.trim_dir_in(flavor, out_dir)
     match kz_lstat(dir) {
         .Ok(.None) => {
-            if !guide_check_out_not_source(src_cmp, src_id, dir, out_dir) { return 2u8 }
+            if !guide_check_out_not_source(src_real, src_id, dir, flavor, out_dir) { return 2u8 }
             try { std.sys.Fs.make_dir_all(dir)? } catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: ${kind}"))
                     return 2u8
                 },
             }
-            if !guide_check_out_not_source(src_cmp, src_id, dir, out_dir) { return 2u8 }
+            if !guide_check_out_not_source(src_real, src_id, dir, flavor, out_dir) { return 2u8 }
         },
         .Ok(.Some(st)) => {
             if !(st.kind is std.sys.FileKind.Dir) {
                 std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: not a regular directory"))
                 return 2u8
             }
-            if !guide_check_out_not_source(src_cmp, src_id, dir, out_dir) { return 2u8 }
+            if !guide_check_out_not_source(src_real, src_id, dir, flavor, out_dir) { return 2u8 }
         },
         .Err(kind) => {
             std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: ${kind}"))
@@ -2179,7 +2092,7 @@ priv fn gen_guide_check(root: str, out_dir: str) -> u8 needs { std.sys.Fs, std.s
             return 1u8
         },
     }
-    let dir: str = guide_trim_out_dir(out_dir)
+    let dir: str = std.path.trim_dir_in(std.path.host_flavor(), out_dir)
     match kz_lstat(dir) {
         .Ok(.Some(st)) => {
             if !(st.kind is std.sys.FileKind.Dir) {

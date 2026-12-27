@@ -64,9 +64,9 @@ test "guide: checkout fallback walks ancestors, leaves includes verbatim, and va
         assert esc.code == 0u8
         assert !esc.text.contains("\x1b")
 
-        write_guide_file("/repo/docs/guide/topics.tsv", "pkgs\t+500\tPkgs\tList\n")?
-        let plus = exec_guide_with("list", .Compact, .Some("/empty/bin/blood"), .Some("/repo"))
-        assert plus.code == 2u8
+        write_guide_file("/repo/docs/guide/topics.tsv", "pkgs\t500\tPkgs\tList\npkgs\t500\tPkgs\tDup\n")?
+        let dup = exec_guide_with("list", .Compact, .Some("/empty/bin/blood"), .Some("/repo"))
+        assert dup.code == 2u8
 
         // Unrelated directory with docs/guide/topics.tsv but no compiler marker is ignored.
         write_guide_file("/other/docs/guide/topics.tsv", "pkgs\t500\tPkgs\tOther\n")?

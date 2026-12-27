@@ -86,15 +86,6 @@ priv fn dd_trim(s: str) -> str {
     s[a..e].clone()
 }
 
-/// Trim leading/trailing ASCII spaces and tabs only, as the include-line regex does.
-priv fn dd_trim_sp(s: str) -> str {
-    let b: [u8] = s
-    let a: u64 = 0u64
-    while a < b.len() && (b[a] == ' ' || b[a] == '\t') { a += 1u64 }
-    let e: u64 = b.len()
-    while e > a && (b[e - 1u64] == ' ' || b[e - 1u64] == '\t') { e -= 1u64 }
-    s[a..e].clone()
-}
 
 /// `s + 0` for non-negative integer caps: skip leading spaces/tabs, take the leading digit run,
 /// saturate at u64 max, and return 0 when there is no digit.
