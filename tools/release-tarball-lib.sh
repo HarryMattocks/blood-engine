@@ -84,7 +84,7 @@ rt_args() {
 
     pkg=apps/$app/package.blood
     [ -f "$pkg" ] || die "no such app: $pkg (apps/<app>/package.blood is the app's manifest)"
-    for _rt_req in apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood; do
+    for _rt_req in tools/build-bdev.sh apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood; do
         [ -f "$_rt_req" ] || die "$_rt_req is missing"
     done
     [ -f tools/release-readme.sh ] || die "tools/release-readme.sh is missing"
@@ -198,21 +198,12 @@ rt_gate() { # asset count, what the assets are, tarballs...
     # Always build blood-dev from this checkout so an older external binary cannot omit newer checks.
     gate_bdev=$work/blood-dev
     if [ ! -x "$gate_bdev" ]; then
-        bdev_src=$work/bdev-src
         bdev_log=$work/logs/bdev-build.log
-        rm -rf -- "$bdev_src" "$work/bdev-db"
-        mkdir -p "$bdev_src/pkg" "$bdev_src/apps"
-        cp -R "$root/std" "$bdev_src/std"
-        cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$bdev_src/pkg/"
-        cp -R "$root/apps/bdev" "$bdev_src/apps/bdev"
-        printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
         printf '  blood-dev  building release-check from checkout\n'
-        if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR -u BLOOD_NATIVE_TARGET BLOOD_STD_STORE=0 \
-            "$blood" --db "$work/bdev-db" build --dev bdev.main -o "$gate_bdev") > "$bdev_log" 2>&1; then
+        if ! sh "$root/tools/build-bdev.sh" "$blood" "$work/bdev-src" "$work/bdev-db" "$gate_bdev" "$root" > "$bdev_log" 2>&1; then
             tail -n 40 "$bdev_log" >&2
             die "failed to build blood-dev for release-check (log: $bdev_log)"
         fi
-        chmod 0755 "$gate_bdev"
     fi
     printf '  gate       blood-dev release-check --strict\n'
     gate_log=$work/logs/gate.log

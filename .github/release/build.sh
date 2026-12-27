@@ -24,7 +24,7 @@ cp -R "$root/apps/$app" "$work/apps/"
 if [ "$app" != bdev ]; then
   cp -R "$root/apps/bdev" "$work/apps/"
 fi
-cp "$root"/tools/{build-linux-tarballs,build-macos-tarball,release-tarball-lib,release-readme}.sh \
+cp "$root"/tools/{build-bdev,build-linux-tarballs,build-macos-tarball,release-tarball-lib,release-readme}.sh \
   "$root/tools/win-release-targets.tsv" "$work/tools/"
 cp "$root/.github/release/tools.json" "$work/.github/release/"
 echo "Workspace { members: [\"std\", \"pkg/**\", \"apps/$app\"] }" > "$work/workspace.blood"

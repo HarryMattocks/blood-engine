@@ -34,6 +34,8 @@ on:
       - apps/bsort/**
       - apps/btoml/**
       - apps/bdev/package.blood
+      - apps/bdev/main.blood
+      - apps/bdev/main/**
       - apps/bdev/release/**
       - pkg/binfmt/**
       - pkg/tar/**
@@ -53,6 +55,7 @@ on:
       - .github/release/with-secrets.sh
       - .github/workflows/release-tool.yml
       - .github/workflows/tool-windows-release.yml
+      - tools/build-bdev.sh
       - tools/build-linux-tarballs.sh
       - tools/build-macos-tarball.sh
       - tools/release-tarball-lib.sh

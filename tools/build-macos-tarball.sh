@@ -36,8 +36,6 @@ rt_args "$@"
 rt_need tar "install tar"
 rt_need strip "install the Xcode command line tools"
 rt_need codesign "install the Xcode command line tools"
-rt_need otool "install the Xcode command line tools (--strict inspects Mach-O dependencies)"
-rt_need file "install file"
 rt_need shasum "install the Xcode command line tools"
 
 rt_outdir
