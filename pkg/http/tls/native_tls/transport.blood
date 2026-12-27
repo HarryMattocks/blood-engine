@@ -216,30 +216,6 @@ priv fn fail_stream(
     (NativeConn.Failed { fd: stream.into_fd() }, HsOutcome.Failed { err, url })
 }
 
-priv fn park_flushing(
-    move stream: tls.io.Stream,
-    alpn: http.TlsAlpn,
-    move server_name: str,
-    move poll: std.sys.Poller,
-    move events: Vec<std.sys.PollEvent>,
-    deadline_ns: u64,
-    move outcome: HsOutcome,
-) -> (NativeConn, HsOutcome) {
-    (NativeConn.Flushing { stream, alpn, server_name, poll, events, deadline_ns }, outcome)
-}
-
-priv fn park_handshaking(
-    move hs: tls.TlsHandshake,
-    move wire: tls.io.Wire,
-    move server_name: str,
-    move poll: std.sys.Poller,
-    move events: Vec<std.sys.PollEvent>,
-    deadline_ns: u64,
-    move outcome: HsOutcome,
-) -> (NativeConn, HsOutcome) {
-    (NativeConn.Handshaking { hs, wire, server_name, poll, events, deadline_ns }, outcome)
-}
-
 priv fn drain_flushing_until(
     store: std.sync.Shared<std.sync.Mutex<NativeTlsState>>,
     lease: Option<(u64, u32, u32)>,
@@ -257,16 +233,19 @@ priv fn drain_flushing_until(
         events: Vec<std.sys.PollEvent> = initial_events,
         server_name: str = initial_server_name,
     ) {
-        if std.tasks.scope_cancelled() {
-            break park_flushing(
-                move cur, alpn, move server_name, move poll, move events,
-                overall_deadline_ns, HsOutcome.Cancelled,
-            )
-        }
-        if std.sys.Clock.now() >= overall_deadline_ns {
-            break park_flushing(
-                move cur, alpn, move server_name, move poll, move events,
-                overall_deadline_ns, HsOutcome.Pending,
+        let cancelled = std.tasks.scope_cancelled()
+        if cancelled || std.sys.Clock.now() >= overall_deadline_ns {
+            let outcome = if cancelled { HsOutcome.Cancelled } else { HsOutcome.Pending }
+            break (
+                NativeConn.Flushing {
+                    stream: cur,
+                    alpn,
+                    server_name,
+                    poll,
+                    events,
+                    deadline_ns: overall_deadline_ns,
+                },
+                outcome,
             )
         }
         let flush = if cur.wants_write() { cur.flush() } else { tls.io.Flush.Done }
@@ -284,19 +263,24 @@ priv fn drain_flushing_until(
                 break fail_stream(move cur, mut poll, move error, server_name),
             tls.io.Flush.Pending => {
                 let waited = wait_handshake_until(store, lease, cur.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)
-                match move waited {
+                let outcome: HsOutcome = match move waited {
                     WaitOutcome.Ready => continue(cur, poll, events, server_name),
-                    WaitOutcome.TimedOut => break park_flushing(
-                        move cur, alpn, move server_name, move poll, move events,
-                        overall_deadline_ns, HsOutcome.Pending,
-                    ),
-                    WaitOutcome.Cancelled => break park_flushing(
-                        move cur, alpn, move server_name, move poll, move events,
-                        overall_deadline_ns, HsOutcome.Cancelled,
-                    ),
+                    WaitOutcome.TimedOut => HsOutcome.Pending,
+                    WaitOutcome.Cancelled => HsOutcome.Cancelled,
                     WaitOutcome.Failed { error } =>
                         break fail_stream(move cur, mut poll, move error, server_name),
                 }
+                break (
+                    NativeConn.Flushing {
+                        stream: cur,
+                        alpn,
+                        server_name,
+                        poll,
+                        events,
+                        deadline_ns: overall_deadline_ns,
+                    },
+                    outcome,
+                )
             },
         }
     }
@@ -321,16 +305,19 @@ priv fn step_handshaking_until(
         server_name: str = initial_server_name,
         stepped: bool = false,
     ) {
-        if std.tasks.scope_cancelled() {
-            break park_handshaking(
-                move hs, move wire, move server_name, move poll, move events,
-                overall_deadline_ns, HsOutcome.Cancelled,
-            )
-        }
-        if stepped && deadline_expired(deadline) {
-            break park_handshaking(
-                move hs, move wire, move server_name, move poll, move events,
-                overall_deadline_ns, HsOutcome.Pending,
+        let cancelled = std.tasks.scope_cancelled()
+        if cancelled || (stepped && deadline_expired(deadline)) {
+            let outcome = if cancelled { HsOutcome.Cancelled } else { HsOutcome.Pending }
+            break (
+                NativeConn.Handshaking {
+                    hs,
+                    wire,
+                    server_name,
+                    poll,
+                    events,
+                    deadline_ns: overall_deadline_ns,
+                },
+                outcome,
             )
         }
         let step: HsStep = try {
@@ -372,21 +359,26 @@ priv fn step_handshaking_until(
                     }
                     let want: std.sys.Interest = if wire.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
                     let waited = wait_handshake_until(store, lease, wire.borrow(), mut poll, mut events, want, deadline)
-                    match move waited {
+                    let outcome: HsOutcome = match move waited {
                         WaitOutcome.Ready => continue(next_hs, wire, poll, events, server_name, true),
-                        WaitOutcome.TimedOut => break park_handshaking(
-                            move next_hs, move wire, move server_name, move poll, move events,
-                            overall_deadline_ns, HsOutcome.Pending,
-                        ),
-                        WaitOutcome.Cancelled => break park_handshaking(
-                            move next_hs, move wire, move server_name, move poll, move events,
-                            overall_deadline_ns, HsOutcome.Cancelled,
-                        ),
+                        WaitOutcome.TimedOut => HsOutcome.Pending,
+                        WaitOutcome.Cancelled => HsOutcome.Cancelled,
                         WaitOutcome.Failed { error } => {
                             let _ = next_hs.abort()
                             break fail_wire(move wire, mut poll, move error, server_name)
                         },
                     }
+                    break (
+                        NativeConn.Handshaking {
+                            hs: next_hs,
+                            wire,
+                            server_name,
+                            poll,
+                            events,
+                            deadline_ns: overall_deadline_ns,
+                        },
+                        outcome,
+                    )
                 },
                 tls.Progress.Established { session, peer } => {
                     let .Some(alpn) = map_opt_alpn(peer.alpn) else {
@@ -565,12 +557,12 @@ priv fn native_write_inner(
                 // or drains the remaining ciphertext.
                 let (drained, flush_res): (tls.io.Stream, FlushWait) =
                     flush_stream_leased_until(store, issuer, slot, gen, move next, mut pl, mut ev, deadline)
-                let res: Result<Option<u64>, NativeIoErr> = match flush_res {
+                let moved: Result<Option<u64>, NativeIoErr> = match flush_res {
                     FlushWait.Done | FlushWait.TimedOut | FlushWait.Cancelled =>
                         Result<Option<u64>, NativeIoErr>.Ok { value: Option.Some(n) },
                     FlushWait.Failed { error } => Result<Option<u64>, NativeIoErr>.Err { error: NativeIoErr.Tls { error } },
                 }
-                break (NativeStream { stream: drained, plain: pbuf, poll: pl, events: ev }, res)
+                break (NativeStream { stream: drained, plain: pbuf, poll: pl, events: ev }, moved)
             },
             tls.io.Flow.Blocked => {
                 match wait_leased_until(store, issuer, slot, gen, next.borrow_fd(), mut pl, mut ev, std.sys.Interest.of(.Writable), deadline) {
