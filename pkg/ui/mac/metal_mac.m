@@ -3602,30 +3602,6 @@ static inline bool run_clip_is_unclipped(bool banded, uint32_t ref_ix) {
     return banded && ref_ix == UI_NO_CLIP;
 }
 
-// Decodes Font.run_style's baseline pitch (1/16 pt, bits 19..30) and untrimmed flag (bit 31)
-// from indexed, banded TextRun clip lane 1 (matches pkg/ui/slab/slab.blood and host/text.blood).
-static inline float ui_run_line_pitch(const TextRun *tr, bool *out_untrimmed) {
-    *out_untrimmed = false;
-    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) !=
-        (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) {
-        return 0.0f;
-    }
-    uint32_t lane1 = 0u;
-    memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
-    uint32_t pitch_16 = (lane1 >> 19u) & 0xFFFu;
-    if (pitch_16 == 0u) return 0.0f;
-    *out_untrimmed = (lane1 & 0x80000000u) != 0u;
-    return (float)pitch_16 / 16.0f;
-}
-
-// Matches ui.line_inset in pkg/ui/slab/slab.blood: extra leading follows the ascent ratio;
-// contracting a line reverses the split.
-static inline float ui_line_inset(float pitch, float natural, float baseline) {
-    if (!(natural > 0.0f)) return 0.0f;
-    float ratio = baseline / natural;
-    float extra = pitch - natural;
-    return extra * (extra >= 0.0f ? ratio : (1.0f - ratio));
-}
 
 // Matches glyph_fs (shaders.metal.inc): low 16 bits == 0xFFFF skip clip_coverage while keeping
 // backdrop polarity in bits 30..31. Emitted only when every glyph quad lies strictly inside the
@@ -3746,6 +3722,34 @@ static uint32_t resolve_run_clip(
     return slot;
 }
 
+// Unions the run's screen-space vertical box [box_y, box_y + box_h] with a natural-space span
+// [ly0, ly1] (scaled by zoom_y, shifted by shift_y), intersects with rclip, and returns ch > 0.5f.
+static inline bool apply_run_vspan(
+    float *box_y, float *box_h, double ly0, double ly1, bool have_span,
+    float zoom_y, float shift_y, bool has_clip, const float rclip[4],
+    float *out_cy, float *out_ch
+) {
+    if (have_span) {
+        double sy0 = ly0 * (double)zoom_y + (double)shift_y;
+        double sy1 = ly1 * (double)zoom_y + (double)shift_y;
+        double uy0 = fmin((double)*box_y, sy0);
+        double uy1 = fmax((double)*box_y + (double)*box_h, sy1);
+        float ny = (float)uy0, nh = (float)(uy1 - uy0);
+        if (isfinite(ny) && isfinite(nh) && nh > 0.0f) {
+            *box_y = ny;
+            *box_h = nh;
+        }
+    }
+    float cy = *box_y, ch = *box_h;
+    if (has_clip) {
+        float y0 = fmaxf(cy, rclip[1]);
+        float y1 = fminf(cy + ch, rclip[1] + rclip[3]);
+        cy = y0; ch = fmaxf(0.0f, y1 - y0);
+    }
+    *out_cy = cy; *out_ch = ch;
+    return isfinite(cy) && ch > 0.5f;
+}
+
 static bool shape_runs_to_glyphs(
     UiMetal *m,
     const TextRun *runs, uint32_t run_count,
@@ -3814,7 +3818,14 @@ static bool shape_runs_to_glyphs(
             rclip[0] >= tr->rect[0] - 0.5f &&
             (rclip[0] + rclip[2]) <= (tr->rect[0] + tr->rect[2] + 0.5f);
         float reach_w = self_clipped_scroll ? (tr->rect[2] - shift_x) : tr->rect[2];
-        float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y, cw = reach_w, ch = tr->rect[3];
+        bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
+        bool untrimmed = false;
+        float pitch = ui_run_line_pitch(tr, &untrimmed);
+        // Untrimmed pitched runs can shift outside tr->rect (including zero-cap_height fonts
+        // with UI_RUN_TRIM_CAP), so defer vertical culling until cur_font metrics are loaded.
+        bool defer_vclip = untrimmed && pitch > 0.0f;
+        float box_y = tr->rect[1] + shift_y, box_h = tr->rect[3];
+        float cx = tr->rect[0] + shift_x, cy = box_y, cw = reach_w, ch = box_h;
         if (has_clip) {
             float x0 = fmaxf(cx, rclip[0]);
             float y0 = fmaxf(cy, rclip[1]);
@@ -3822,13 +3833,16 @@ static bool shape_runs_to_glyphs(
             float y1 = fminf(cy + ch, rclip[1] + rclip[3]);
             cx = x0; cy = y0; cw = fmaxf(0.0f, x1 - x0); ch = fmaxf(0.0f, y1 - y0);
         }
-        if (!isfinite(cx) || !isfinite(cy) || !(cw > 0.5f) || !(ch > 0.5f)) continue;
+        if (!isfinite(cx) || !isfinite(cy) || !(cw > 0.5f) ||
+            (!defer_vclip && !(ch > 0.5f)) || (has_clip && !(rclip[3] > 0.5f))) continue;
         if (!out_clips || !out_clip_count) continue;
         float out_y = cy, out_h = ch;
         uint32_t feather_bits = 0u;
         // The soft edge stays on the stationary mask, not on the
         // translating face. Keep ordinary clip indices byte-identical.
-        if (isfinite(tr->fade_y) && tr->fade_y > 0.0f && has_clip && rclip[2] > 0.0f && rclip[3] > 0.0f) {
+        bool has_fade_y = isfinite(tr->fade_y) && tr->fade_y > 0.0f &&
+            has_clip && rclip[2] > 0.0f && rclip[3] > 0.0f;
+        if (has_fade_y) {
             uint32_t feather = (uint32_t)lrintf(fminf(255.0f, tr->fade_y) * 64.0f) & 0x3FFFu;
             feather_bits = feather << 16;
             out_y = rclip[1];
@@ -3844,7 +3858,7 @@ static bool shape_runs_to_glyphs(
             };
         }
         // Empty or out-of-range effective clip discards every fragment in clip_coverage.
-        if (!(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
+        if (!defer_vclip && !(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
               want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) continue;
         uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
         uint32_t clip_ix = 0u; // Stamped after emission via resolve_run_clip.
@@ -3886,15 +3900,44 @@ static bool shape_runs_to_glyphs(
             shift_px[0] /= zoom;
             shift_px[1] /= zoom_y;
         }
+        float size_pt = (float)tr->size_milli / 64.0f;
+        bool wrapped = !trim_cap && tr->rect[3] > size_pt * 2.2f;
+        float sl_y = tr->rect[1], sl_h = tr->rect[3];
+        // Wrapped untrimmed runs finalize their vertical clip once origins[0].y is read below,
+        // because CoreText's first baseline can exceed cur_asc (and line_h on fallback fonts).
+        if (defer_vclip && !wrapped) {
+            double ly0 = 0.0, ly1 = 0.0;
+            bool have_span = false;
+            if (!(trim_cap && cur_cap > 0.0f)) {
+                float nat_h = cur_asc + cur_desc + cur_lead;
+                if (nat_h > 0.0f && isfinite(nat_h)) {
+                    float base = cur_asc + cur_lead * 0.5f;
+                    sl_y = tr->rect[1] + (tr->rect[3] - pitch) * 0.5f +
+                        ui_line_inset(pitch, nat_h, base);
+                    sl_h = nat_h;
+                    ly0 = (double)sl_y;
+                    ly1 = ly0 + (double)sl_h;
+                    have_span = true;
+                }
+            }
+            if (!apply_run_vspan(&box_y, &box_h, ly0, ly1, have_span, zoom_y, shift_y,
+                                 has_clip, rclip, &cy, &ch)) continue;
+            if (!has_fade_y) {
+                want_clip = (clip_indexed && has_clip)
+                    ? ui_clip_intersect_aabb(ref_clip, cx, cy, cw, ch)
+                    : (ClipRect){
+                        .rect = { cx, cy, cw, ch },
+                        .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+                    };
+            }
+            if (!(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
+                  want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) continue;
+        }
         if (__builtin_expect(m->trace.enabled, 0)) {
             if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
         }
-        float size_pt = (float)tr->size_milli / 64.0f;
         bool ok = true;
-        bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
-        bool untrimmed = false;
-        float pitch = ui_run_line_pitch(tr, &untrimmed);
-        if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
+        if (wrapped) {
             const uint8_t *run_text = text_bytes + tr->byte_off;
             uint32_t run_len = tr->byte_len;
             // Match Blood layout's line box: ascent + descent + leading (1.0x metric
@@ -4003,6 +4046,36 @@ static bool shape_runs_to_glyphs(
                     CTFrameGetLineOrigins(frame, CFRangeMake(first, chunk), origins);
                     if (by_lines && first == 0 && chunk > 0) {
                         first_base = (float)(built_h - origins[0].y);
+                        if (untrimmed) {
+                            double max_lines = floor(rel_bottom / (double)pitch);
+                            if ((max_lines + 1.0) * (double)pitch <= rel_bottom) max_lines += 1.0;
+                            if (max_lines * (double)pitch > rel_bottom) max_lines -= 1.0;
+                            double drawn = fmin(max_lines, (double)nlines);
+                            double delta = (double)first_base - (double)cur_asc;
+                            double ly0 = (double)tr->rect[1] + (double)inset;
+                            double dy0 = ly0 + fmin(0.0, delta);
+                            double dy1 = ly0 + (drawn - 1.0) * (double)pitch +
+                                (double)nat_f + fmax(0.0, delta);
+                            bool vis = drawn >= 1.0 && apply_run_vspan(&box_y, &box_h, dy0, dy1,
+                                true, zoom_y, shift_y, has_clip, rclip, &cy, &ch);
+                            if (vis && !has_fade_y) {
+                                want_clip = (clip_indexed && has_clip)
+                                    ? ui_clip_intersect_aabb(ref_clip, cx, cy, cw, ch)
+                                    : (ClipRect){
+                                        .rect = { cx, cy, cw, ch },
+                                        .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+                                    };
+                            }
+                            if (!vis || !(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
+                                          want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) {
+                                if (__builtin_expect(m->trace.enabled, 0)) {
+                                    if (want_overlay) m->trace.cur.ov_runs--;
+                                    else m->trace.cur.base_runs--;
+                                }
+                                stop = true;
+                                break;
+                            }
+                        }
                     }
                     for (CFIndex li = 0; li < chunk; li++) {
                         CFIndex idx = first + li;
@@ -4030,17 +4103,10 @@ static bool shape_runs_to_glyphs(
             }
         } else {
             // Untrimmed single-line runs keep outer leading; place the natural box at the
-            // requested baseline while leaving tr unchanged for run_box clipping below.
+            // requested baseline (already folded into box_y/box_h above).
             TextRun line_tr = *tr;
-            if (!trim_cap && untrimmed && pitch > 0.0f) {
-                float nat_h = cur_asc + cur_desc + cur_lead;
-                if (nat_h > 0.0f && isfinite(nat_h)) {
-                    float base = cur_asc + cur_lead * 0.5f;
-                    line_tr.rect[1] += (tr->rect[3] - pitch) * 0.5f +
-                        ui_line_inset(pitch, nat_h, base);
-                    line_tr.rect[3] = nat_h;
-                }
-            }
+            line_tr.rect[1] = sl_y;
+            line_tr.rect[3] = sl_h;
             const TextRun *sl = &line_tr;
             if (cur_has_features || !try_emit_fast_single_line(m, sl, text_bytes + sl->byte_off, sl->byte_len,
                                                   trim_cap, self_clipped_scroll, font, cur_font_id,
@@ -4089,7 +4155,7 @@ static bool shape_runs_to_glyphs(
                 }
             }
             ClipRect run_box = {
-                .rect = { tr->rect[0] + shift_x, tr->rect[1] + shift_y, reach_w, tr->rect[3] },
+                .rect = { tr->rect[0] + shift_x, box_y, reach_w, box_h },
                 .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
             };
             uint32_t base_slot = resolve_run_clip(m, g_items + g_start, g_end - g_start,
