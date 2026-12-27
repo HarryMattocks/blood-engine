@@ -74,7 +74,7 @@ priv fn glue_extract_asm_fn(asm_text: str, label: str) -> str {
 priv fn write_type_glue_in_test(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64) fails { BodyGap } {
     let seen: Vec<u32> = Vec.new()
     let spill = SpillU32Set {}
-    write_type_glue_in(mut out, m, mut memo, ids, mut index, id, GLUE_ALL, mut seen, mut spill)?
+    write_type_glue_in(mut out, m, mut memo, ids, mut index, id, std.Flags8.all<TypeGlueOp>(), mut seen, mut spill)?
 }
 
 priv fn write_cell_disposers_in_test(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64) fails { BodyGap } {
@@ -86,7 +86,7 @@ priv fn write_cell_disposers_in_test(mut out: GlueOut, m: BirModule, mut memo: E
 priv fn write_buf_type_glue_in_test(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, elem: u32) fails { BodyGap } {
     let seen: Vec<u32> = Vec.new()
     let spill = SpillU32Set {}
-    write_buf_type_glue_in(mut out, m, mut memo, ids, mut index, id, elem, GLUE_ALL, mut seen, mut spill)?
+    write_buf_type_glue_in(mut out, m, mut memo, ids, mut index, id, elem, std.Flags8.all<TypeGlueOp>(), mut seen, mut spill)?
 }
 
 test "unit_rt_ir emits TLS side-stack { ptr, len, cap, dispose } without overwriting dead header words" {

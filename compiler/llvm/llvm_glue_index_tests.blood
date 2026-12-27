@@ -9,33 +9,33 @@ test "intern_glue_indexed stays lazy below threshold, interns transitively, and 
     }
     let memo = abi_memo(m)
     let ids: Vec<u32> = []
-    let ops: Vec<GlueMask> = []
+    let ops: Vec<std.Flags8<TypeGlueOp>> = []
     let idx = GlueInternIndex {}
     // Below threshold: slots unallocated and rows empty.
     for i in 0u32..7u32 {
-        assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, i, GLUE_ALL) == i.to_u64()
+        assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, i, std.Flags8.all<TypeGlueOp>()) == i.to_u64()
     }
     assert idx.rows.slots.len() == 0u64 && idx.rows.is_empty() && ids.len() == 7u64 && ops.len() == 7u64
     // Duplicate below threshold stays linear and keeps id.
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 3u32, GLUE_ALL) == 3u64
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 3u32, std.Flags8.all<TypeGlueOp>()) == 3u64
     assert idx.rows.is_empty()
     // Crossing threshold populates the index and matches first-seen order.
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 7u32, GLUE_ALL) == 7u64
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 8u32, GLUE_ALL) == 8u64
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 7u32, std.Flags8.all<TypeGlueOp>()) == 7u64
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 8u32, std.Flags8.all<TypeGlueOp>()) == 8u64
     assert idx.rows.indexed == 9u64 && idx.rows.unique == 9u64
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 2u32, GLUE_ALL) == 2u64
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 2u32, std.Flags8.all<TypeGlueOp>()) == 2u64
     // External push with duplicate keeps first-seen id (0, not 9) and never inflates unique.
     ids.push(0u32)
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 0u32, GLUE_ALL) == 0u64
-    assert idx.rows.indexed == 10u64 && idx.rows.unique == 9u64 && ops.len() == 10u64 && ops[9] == GLUE_ALL
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 0u32, std.Flags8.all<TypeGlueOp>()) == 0u64
+    assert idx.rows.indexed == 10u64 && idx.rows.unique == 9u64 && ops.len() == 10u64 && ops[9] == std.Flags8.all<TypeGlueOp>()
     // Shrinking ids resets the index and evicts stale entries (and resyncs ops).
     ids.truncate(5u64)
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 8u32, GLUE_ALL) == 5u64
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 8u32, std.Flags8.all<TypeGlueOp>()) == 5u64
     assert ids.len() == 9u64 && ops.len() == 9u64 && idx.rows.indexed == 9u64 && idx.rows.unique == 9u64
     // Transitive child interning emits root-first preorder [20, 19, ..., 0] on a fresh table.
-    let a: Vec<u32> = []; let ao: Vec<GlueMask> = []; let ai = GlueInternIndex {}
+    let a: Vec<u32> = []; let ao: Vec<std.Flags8<TypeGlueOp>> = []; let ai = GlueInternIndex {}
     let b: Vec<u32> = []
-    let ga = intern_glue_indexed(mut a, mut ao, mut ai, m, mut memo, 20u32, GLUE_ALL)
+    let ga = intern_glue_indexed(mut a, mut ao, mut ai, m, mut memo, 20u32, std.Flags8.all<TypeGlueOp>())
     let gb = intern_glue(mut b, m, mut memo, 20u32)
     assert ga == 0u64 && gb == 0u64 && a.len() == 21u64 && b.len() == 21u64
     for i in 0u64..21u64 {
@@ -44,7 +44,7 @@ test "intern_glue_indexed stays lazy below threshold, interns transitively, and 
     }
     // Truncate to empty resets the index and interns from 0 (or hits nothing).
     a.truncate(0u64)
-    assert intern_glue_indexed(mut a, mut ao, mut ai, m, mut memo, 20u32, GLUE_ALL) == 0u64
+    assert intern_glue_indexed(mut a, mut ao, mut ai, m, mut memo, 20u32, std.Flags8.all<TypeGlueOp>()) == 0u64
     assert a.len() == 21u64 && ao.len() == 21u64 && ai.rows.indexed == 21u64 && ai.rows.unique == 21u64
 }
 
@@ -350,7 +350,7 @@ priv fn glue_mask_test_module() -> BirModule {
     m
 }
 
-priv fn glue_mask_of(ids: Vec<u32>, ops: Vec<GlueMask>, ty: u32) -> Option<GlueMask> {
+priv fn glue_mask_of(ids: Vec<u32>, ops: Vec<std.Flags8<TypeGlueOp>>, ty: u32) -> Option<std.Flags8<TypeGlueOp>> {
     for i in 0..ids.len() {
         if ids[i] == ty { return Option.Some(ops[i]) }
     }
@@ -364,56 +364,56 @@ priv fn glue_has_sym(defs: Vec<IrGlueDef>, sym: str) -> bool {
     false
 }
 
-test "intern_glue_indexed propagates per-op GlueMask, widens monotonically, and terminates on cycles" {
+test "intern_glue_indexed propagates per-op TypeGlueOp flags, widens monotonically, and terminates on cycles" {
     let m = glue_mask_test_module()
     let memo = abi_memo(m)
     assert is_cell(m.enums[0], m, 1u32) && !is_cell(m.enums[0], m, 0u32)
 
     // buf<str> BUF_COW demands only RETAIN on str, never DROP or BUF_COW.
-    let ids: Vec<u32> = []; let ops: Vec<GlueMask> = []; let idx = GlueInternIndex {}
-    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 2u32, GLUE_BUF_COW) == 0u64
-    assert glue_mask_of(ids, ops, 2u32) == Option.Some(GLUE_BUF_COW)
-    assert glue_mask_of(ids, ops, 1u32) == Option.Some(GLUE_RETAIN)
+    let ids: Vec<u32> = []; let ops: Vec<std.Flags8<TypeGlueOp>> = []; let idx = GlueInternIndex {}
+    assert intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, 2u32, std.Flags8.of(TypeGlueOp.BufCow)) == 0u64
+    assert glue_mask_of(ids, ops, 2u32) == Option.Some(std.Flags8.of(TypeGlueOp.BufCow))
+    assert glue_mask_of(ids, ops, 1u32) == Option.Some(std.Flags8.of(TypeGlueOp.Retain))
     assert ids.len() == 2u64
 
     // Shared<str> RETAIN bumps only the refcount; widening to DROP pulls in str DROP.
-    let s_ids: Vec<u32> = []; let s_ops: Vec<GlueMask> = []; let s_idx = GlueInternIndex {}
-    let _ = intern_glue_indexed(mut s_ids, mut s_ops, mut s_idx, m, mut memo, 3u32, GLUE_RETAIN)
-    assert s_ids.len() == 1u64 && glue_mask_of(s_ids, s_ops, 3u32) == Option.Some(GLUE_RETAIN)
-    let _ = intern_glue_indexed(mut s_ids, mut s_ops, mut s_idx, m, mut memo, 3u32, GLUE_DROP)
-    assert glue_mask_of(s_ids, s_ops, 3u32) == Option.Some(glue_or(GLUE_RETAIN, GLUE_DROP))
-    assert glue_mask_of(s_ids, s_ops, 1u32) == Option.Some(GLUE_DROP)
+    let s_ids: Vec<u32> = []; let s_ops: Vec<std.Flags8<TypeGlueOp>> = []; let s_idx = GlueInternIndex {}
+    let _ = intern_glue_indexed(mut s_ids, mut s_ops, mut s_idx, m, mut memo, 3u32, std.Flags8.of(TypeGlueOp.Retain))
+    assert s_ids.len() == 1u64 && glue_mask_of(s_ids, s_ops, 3u32) == Option.Some(std.Flags8.of(TypeGlueOp.Retain))
+    let _ = intern_glue_indexed(mut s_ids, mut s_ops, mut s_idx, m, mut memo, 3u32, std.Flags8.of(TypeGlueOp.Drop))
+    assert glue_mask_of(s_ids, s_ops, 3u32) == Option.Some(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
+    assert glue_mask_of(s_ids, s_ops, 1u32) == Option.Some(std.Flags8.of(TypeGlueOp.Drop))
 
-    // SlabArena never visits its element type even under GLUE_ALL.
-    let a_ids: Vec<u32> = []; let a_ops: Vec<GlueMask> = []; let a_idx = GlueInternIndex {}
-    let _ = intern_glue_indexed(mut a_ids, mut a_ops, mut a_idx, m, mut memo, 5u32, GLUE_ALL)
+    // SlabArena never visits its element type even under all flags.
+    let a_ids: Vec<u32> = []; let a_ops: Vec<std.Flags8<TypeGlueOp>> = []; let a_idx = GlueInternIndex {}
+    let _ = intern_glue_indexed(mut a_ids, mut a_ops, mut a_idx, m, mut memo, 5u32, std.Flags8.all<TypeGlueOp>())
     assert a_ids.len() == 1u64
 
     // Pair { s: str, b: buf<str> } REHOME visits only inline str, not buf<str>.
-    let p_ids: Vec<u32> = []; let p_ops: Vec<GlueMask> = []; let p_idx = GlueInternIndex {}
-    let _ = intern_glue_indexed(mut p_ids, mut p_ops, mut p_idx, m, mut memo, 6u32, GLUE_REHOME)
-    assert glue_mask_of(p_ids, p_ops, 6u32) == Option.Some(GLUE_REHOME)
-    assert glue_mask_of(p_ids, p_ops, 1u32) == Option.Some(GLUE_REHOME)
+    let p_ids: Vec<u32> = []; let p_ops: Vec<std.Flags8<TypeGlueOp>> = []; let p_idx = GlueInternIndex {}
+    let _ = intern_glue_indexed(mut p_ids, mut p_ops, mut p_idx, m, mut memo, 6u32, std.Flags8.of(TypeGlueOp.Rehome))
+    assert glue_mask_of(p_ids, p_ops, 6u32) == Option.Some(std.Flags8.of(TypeGlueOp.Rehome))
+    assert glue_mask_of(p_ids, p_ops, 1u32) == Option.Some(std.Flags8.of(TypeGlueOp.Rehome))
     assert glue_mask_of(p_ids, p_ops, 2u32) is Option.None
 
     // Recursive enum: REHOME skips cell variant Node (CellWrap); widening to DROP then RETAIN
     // terminates on the Rec -> Rec edge and keeps CellWrap free of REHOME.
-    let r_ids: Vec<u32> = []; let r_ops: Vec<GlueMask> = []; let r_idx = GlueInternIndex {}
-    let rid = intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, GLUE_REHOME)
-    assert glue_mask_of(r_ids, r_ops, 8u32) == Option.Some(GLUE_REHOME)
-    assert glue_mask_of(r_ids, r_ops, 1u32) == Option.Some(GLUE_REHOME)
+    let r_ids: Vec<u32> = []; let r_ops: Vec<std.Flags8<TypeGlueOp>> = []; let r_idx = GlueInternIndex {}
+    let rid = intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, std.Flags8.of(TypeGlueOp.Rehome))
+    assert glue_mask_of(r_ids, r_ops, 8u32) == Option.Some(std.Flags8.of(TypeGlueOp.Rehome))
+    assert glue_mask_of(r_ids, r_ops, 1u32) == Option.Some(std.Flags8.of(TypeGlueOp.Rehome))
     assert glue_mask_of(r_ids, r_ops, 7u32) is Option.None
-    assert intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, GLUE_DROP) == rid
-    assert glue_mask_of(r_ids, r_ops, 8u32) == Option.Some(glue_or(GLUE_REHOME, GLUE_DROP))
-    assert glue_mask_of(r_ids, r_ops, 7u32) == Option.Some(GLUE_DROP)
-    assert glue_mask_of(r_ids, r_ops, 1u32) == Option.Some(glue_or(GLUE_REHOME, GLUE_DROP))
-    assert intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, GLUE_RETAIN) == rid
-    let rdh = glue_or(glue_or(GLUE_RETAIN, GLUE_DROP), GLUE_REHOME)
+    assert intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, std.Flags8.of(TypeGlueOp.Drop)) == rid
+    assert glue_mask_of(r_ids, r_ops, 8u32) == Option.Some(std.Flags8.of(TypeGlueOp.Rehome).with(.Drop))
+    assert glue_mask_of(r_ids, r_ops, 7u32) == Option.Some(std.Flags8.of(TypeGlueOp.Drop))
+    assert glue_mask_of(r_ids, r_ops, 1u32) == Option.Some(std.Flags8.of(TypeGlueOp.Rehome).with(.Drop))
+    assert intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, std.Flags8.of(TypeGlueOp.Retain)) == rid
+    let rdh = std.Flags8.of(TypeGlueOp.Retain).with(.Drop).with(.Rehome)
     assert glue_mask_of(r_ids, r_ops, 8u32) == Option.Some(rdh)
-    assert glue_mask_of(r_ids, r_ops, 7u32) == Option.Some(glue_or(GLUE_RETAIN, GLUE_DROP))
+    assert glue_mask_of(r_ids, r_ops, 7u32) == Option.Some(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
     assert glue_mask_of(r_ids, r_ops, 1u32) == Option.Some(rdh)
     let len_before = r_ids.len()
-    assert intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, GLUE_DROP) == rid
+    assert intern_glue_indexed(mut r_ids, mut r_ops, mut r_idx, m, mut memo, 8u32, std.Flags8.of(TypeGlueOp.Drop)) == rid
     assert r_ids.len() == len_before
 }
 
@@ -431,7 +431,7 @@ test "layout_glue_group_fresh emits only demanded ops, caches per op, and merges
     ]
     let memo_drop = emit_memo(m_drop)
     let f1: Vec<str> = []
-    let d1 = layout_glue_group_fresh(m_drop, mut memo_drop, [2u32, 1u32], [GLUE_DROP, GLUE_DROP], ["bs", "s"], [], [], .X86_64Linux, shard, mut f1)?
+    let d1 = layout_glue_group_fresh(m_drop, mut memo_drop, [2u32, 1u32], [std.Flags8.of(TypeGlueOp.Drop), std.Flags8.of(TypeGlueOp.Drop)], ["bs", "s"], [], [], .X86_64Linux, shard, mut f1)?
     assert d1.len() == 2u64
     assert glue_has_sym(d1, "__blood_drop_0") && glue_has_sym(d1, "__blood_drop_1")
     assert !glue_has_sym(d1, "__blood_retain_0") && !glue_has_sym(d1, "__blood_buf_cow_0")
@@ -441,7 +441,7 @@ test "layout_glue_group_fresh emits only demanded ops, caches per op, and merges
 
     // Second unit in the same shard adds BUF_COW on buf<str> and RETAIN on str: only new ops emit.
     let f2: Vec<str> = []
-    let d2 = layout_glue_group_fresh(m, mut memo, [2u32, 1u32], [glue_or(GLUE_DROP, GLUE_BUF_COW), glue_or(GLUE_DROP, GLUE_RETAIN)], ["bs", "s"], [], [], .X86_64Linux, shard, mut f2)?
+    let d2 = layout_glue_group_fresh(m, mut memo, [2u32, 1u32], [std.Flags8.of(TypeGlueOp.Drop).with(.BufCow), std.Flags8.of(TypeGlueOp.Drop).with(.Retain)], ["bs", "s"], [], [], .X86_64Linux, shard, mut f2)?
     assert d2.len() == 2u64
     assert glue_has_sym(d2, "__blood_buf_cow_0") && glue_has_sym(d2, "__blood_retain_1")
     for k in move f2 { shard.insert(move k); () }
@@ -449,27 +449,41 @@ test "layout_glue_group_fresh emits only demanded ops, caches per op, and merges
 
     // Third unit repeating the same masks is a full shard hit.
     let f3: Vec<str> = []
-    let d3 = layout_glue_group_fresh(m, mut memo, [2u32, 1u32], [glue_or(GLUE_DROP, GLUE_BUF_COW), glue_or(GLUE_DROP, GLUE_RETAIN)], ["bs", "s"], [], [], .X86_64Linux, shard, mut f3)?
+    let d3 = layout_glue_group_fresh(m, mut memo, [2u32, 1u32], [std.Flags8.of(TypeGlueOp.Drop).with(.BufCow), std.Flags8.of(TypeGlueOp.Drop).with(.Retain)], ["bs", "s"], [], [], .X86_64Linux, shard, mut f3)?
     assert d3.len() == 0u64 && f3.len() == 0u64
 
-    // Box<str> and SlabArena drop-only omit retain (without needing box_alloc_cell).
+    // Box<str> and SlabArena drop-only walk Box -> str directly (skipping buf<str> = 2) and omit
+    // retain (without needing box_alloc_cell).
     let empty_sh: Set<str> = Set.new()
+    let bd_ids: Vec<u32> = []; let bd_ops: Vec<std.Flags8<TypeGlueOp>> = []; let bd_idx = GlueInternIndex {}
+    let _ = intern_glue_indexed(mut bd_ids, mut bd_ops, mut bd_idx, m_drop, mut memo_drop.abi, 10u32, std.Flags8.of(TypeGlueOp.Drop))
+    let _ = intern_glue_indexed(mut bd_ids, mut bd_ops, mut bd_idx, m_drop, mut memo_drop.abi, 5u32, std.Flags8.of(TypeGlueOp.Drop))
+    assert bd_ids == [10u32, 1u32, 5u32]
     let fb: Vec<str> = []
-    let db = layout_glue_group_fresh(m_drop, mut memo_drop, [10u32, 1u32, 5u32], [GLUE_DROP, GLUE_DROP, GLUE_DROP], ["bx", "s", "sa"], [], [], .X86_64Linux, empty_sh, mut fb)?
+    let db = layout_glue_group_fresh(m_drop, mut memo_drop, bd_ids, bd_ops, ["bx", "s", "sa"], [], [], .X86_64Linux, empty_sh, mut fb)?
     assert glue_has_sym(db, "__blood_drop_0") && !glue_has_sym(db, "__blood_retain_0")
     assert glue_has_sym(db, "__blood_drop_2") && !glue_has_sym(db, "__blood_retain_2")
 
-    // Box<str> retain-only and Channel<str> retain-only (without str in ids) omit drop helpers.
+    // Box<str> retain-only skips buf<str> (no buf_copy_val_aligned needed) and omits drop helpers.
+    let m_bret = m.clone()
+    m_bret.runtime = [
+        BirName { def: 4, name: "std.rt.str_clone_val" },
+        BirName { def: 8, name: "std.rt.box_alloc_cell" },
+    ]
+    let memo_bret = emit_memo(m_bret)
+    let br_ids: Vec<u32> = []; let br_ops: Vec<std.Flags8<TypeGlueOp>> = []; let br_idx = GlueInternIndex {}
+    let _ = intern_glue_indexed(mut br_ids, mut br_ops, mut br_idx, m_bret, mut memo_bret.abi, 10u32, std.Flags8.of(TypeGlueOp.Retain))
+    assert br_ids == [10u32, 1u32]
     let fbr: Vec<str> = []
-    let dbr = layout_glue_group_fresh(m, mut memo, [10u32, 1u32], [GLUE_RETAIN, GLUE_RETAIN], ["bx", "s"], [], [], .X86_64Linux, empty_sh, mut fbr)?
-    assert glue_has_sym(dbr, "__blood_retain_0") && !glue_has_sym(dbr, "__blood_drop_0")
+    let dbr = layout_glue_group_fresh(m_bret, mut memo_bret, br_ids, br_ops, ["bx", "s"], [], [], .X86_64Linux, empty_sh, mut fbr)?
+    assert dbr.len() == 2u64 && glue_has_sym(dbr, "__blood_retain_0") && !glue_has_sym(dbr, "__blood_drop_0")
     let fch: Vec<str> = []
-    let dch = layout_glue_group_fresh(m, mut memo, [4u32], [GLUE_RETAIN], ["ch"], [], [], .X86_64Linux, empty_sh, mut fch)?
+    let dch = layout_glue_group_fresh(m, mut memo, [4u32], [std.Flags8.of(TypeGlueOp.Retain)], ["ch"], [], [], .X86_64Linux, empty_sh, mut fch)?
     assert dch.len() == 1u64 && glue_has_sym(dch, "__blood_retain_0")
 
     // Recursive enum retain-only emits retain + cell cloner, skipping drop and cell disposer.
     let fr: Vec<str> = []
-    let dr = layout_glue_group_fresh(m, mut memo, [8u32, 1u32, 7u32], [GLUE_RETAIN, GLUE_RETAIN, GLUE_RETAIN], ["rec", "s", "cw"], [], [], .X86_64Linux, empty_sh, mut fr)?
+    let dr = layout_glue_group_fresh(m, mut memo, [8u32, 1u32, 7u32], [std.Flags8.of(TypeGlueOp.Retain), std.Flags8.of(TypeGlueOp.Retain), std.Flags8.of(TypeGlueOp.Retain)], ["rec", "s", "cw"], [], [], .X86_64Linux, empty_sh, mut fr)?
     assert glue_has_sym(dr, "__blood_retain_0") && glue_has_sym(dr, "__blood_retain_0_cell_1")
     assert !glue_has_sym(dr, "__blood_drop_0") && !glue_has_sym(dr, "__blood_dispose_cell_0_1")
 
@@ -494,7 +508,7 @@ test "layout_glue_group_fresh emits only demanded ops, caches per op, and merges
     let mm_bad = emit_memo(m_bad)
     let f_bad: Vec<str> = []
     let e_bad = try {
-        let _ = layout_glue_group_fresh(m_bad, mut mm_bad, [4u32, 1u32], [GLUE_REHOME, GLUE_REHOME], ["bad", "s"], [], [], .X86_64Linux, empty_sh, mut f_bad)?
+        let _ = layout_glue_group_fresh(m_bad, mut mm_bad, [4u32, 1u32], [std.Flags8.of(TypeGlueOp.Rehome), std.Flags8.of(TypeGlueOp.Rehome)], ["bad", "s"], [], [], .X86_64Linux, empty_sh, mut f_bad)?
         ""
     } catch { BodyGap { reason } => reason }
     assert e_bad.contains("no payload layout")
@@ -508,11 +522,11 @@ test "layout_glue_group_fresh emits only demanded ops, caches per op, and merges
     mu.glue_tags.insert(1u32, "t_dup")
     mu.glue_tags.insert(9u32, "t_dup")
     let fd: Vec<str> = []
-    let dd = layout_glue_group_fresh(m, mut mu, [1u32, 1u32], [GLUE_DROP, glue_or(GLUE_DROP, GLUE_RETAIN)], ["t_dup", "t_dup"], [], [], .X86_64Linux, empty_sh, mut fd)?
+    let dd = layout_glue_group_fresh(m, mut mu, [1u32, 1u32], [std.Flags8.of(TypeGlueOp.Drop), std.Flags8.of(TypeGlueOp.Drop).with(.Retain)], ["t_dup", "t_dup"], [], [], .X86_64Linux, empty_sh, mut fd)?
     assert dd.len() == 2u64 && glue_has_sym(dd, "__blood_drop_t_dup") && glue_has_sym(dd, "__blood_retain_t_dup")
     let fc: Vec<str> = []
     let ec = try {
-        let _ = layout_glue_group_fresh(m, mut mu, [1u32, 9u32], [GLUE_DROP, GLUE_DROP], ["t_dup", "t_dup"], [], [], .X86_64Linux, empty_sh, mut fc)?
+        let _ = layout_glue_group_fresh(m, mut mu, [1u32, 9u32], [std.Flags8.of(TypeGlueOp.Drop), std.Flags8.of(TypeGlueOp.Drop)], ["t_dup", "t_dup"], [], [], .X86_64Linux, empty_sh, mut fc)?
         ""
     } catch { BodyGap { reason } => reason }
     assert ec.contains("structurally different types")

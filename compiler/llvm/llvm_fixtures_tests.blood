@@ -379,14 +379,14 @@ priv fn module_metadata_lines_at(mode: LocateMode, cu_file: str, dir: str, base:
 }
 
 priv fn intern_glue(mut ids: Vec<u32>, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    let ops: Vec<GlueMask> = []
+    let ops: Vec<std.Flags8<TypeGlueOp>> = []
     let idx = GlueInternIndex {}
-    intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, ty, GLUE_ALL)
+    intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, ty, std.Flags8.all<TypeGlueOp>())
 }
 
 /// Marks all four per-op type glue keys for `tag` as already written in `shard`.
 priv fn insert_all_ty_glue(mut shard: Set<str>, tag: str) {
-    for op in [GLUE_RETAIN, GLUE_DROP, GLUE_BUF_COW, GLUE_REHOME] {
+    for op in [TypeGlueOp.Retain, .Drop, .BufCow, .Rehome] {
         shard.insert(glue_op_shard_key(op, tag))
     }
 }

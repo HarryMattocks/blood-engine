@@ -325,14 +325,14 @@ priv fn buf_elem_retain_tail(mode: ElemRetain, from_lbl: str, elem_lty: str, eta
 /// Slow clone and free runtime calls are `noinline` so full LTO keeps the guard inline without
 /// duplicating the slow path into every inlined site. Neither is `cold`, or LLVM would propagate
 /// `cold` onto callers (and internalized `__blood_buf_cow_*`) that always clone, copy, or free.
-priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, elem: u32, need: GlueMask, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, elem: u32, need: std.Flags8<TypeGlueOp>, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
     let tag = memo_glue_tag(m, memo, id, ids[id])?
     check_type_ids_with_seen(m, mut memo.abi, elem, "buf element", mut seen, mut spill)?
     let owned = require_owns_buf(m, elem, mut memo.abi, "buf element")?
     let esa: TypeLayout = layout_or_gap(m, mut memo.abi, elem, "buf element")?
-    let need_ret = glue_has(need, GLUE_RETAIN)
-    let need_drop = glue_has(need, GLUE_DROP)
-    let need_cow = glue_has(need, GLUE_BUF_COW)
+    let need_ret = need.contains(.Retain)
+    let need_drop = need.contains(.Drop)
+    let need_cow = need.contains(.BufCow)
     let need_copy = need_ret || need_cow
     if !need_copy && !need_drop { return }
     let elem_lty = if owned { mem_ty(m, mut memo, elem) } else { "" }
@@ -407,10 +407,10 @@ pub fn write_type_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: 
     let seen: Vec<u32> = Vec.new()
     let spill = SpillU32Set {}
     let index = GlueIndex {}
-    write_type_glue_in(mut out, m, mut memo, ids, mut index, id, GLUE_ALL, mut seen, mut spill)?
+    write_type_glue_in(mut out, m, mut memo, ids, mut index, id, std.Flags8.all<TypeGlueOp>(), mut seen, mut spill)?
 }
 
-priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, need: GlueMask, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, need: std.Flags8<TypeGlueOp>, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
     if id >= ids.len() { fail BodyGap { reason: "type glue index ${id} out of bounds (len ${ids.len()})" } }
     let ty = ids[id]
     if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "type glue type ${ty.to_u64()} is out of bounds" } }
@@ -424,7 +424,7 @@ priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, i
             let sty = str_handle_ty(pw)
             let ci = str_cap_idx(pw)
             let pf = plain_frame()
-            if glue_has(need, GLUE_RETAIN) {
+            if need.contains(.Retain) {
                 let ret_sym = rt_symbol_in(m, memo, "std.rt.str_clone_val")?
                 let li = str_len_idx(pw)
                 // On 32-bit targets `str_clone_val` may return inline SSO words (1..=23 B); keep
@@ -439,8 +439,8 @@ priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, i
                 let ret_body: str = "entry:\n${ret_guard}clone:\n  %dp = load ptr, ptr %p, align 8\n  %lp = getelementptr inbounds $sty, ptr %p, i64 0, i32 $li\n  %len = load i64, ptr %lp, align 8\n  %di = ptrtoint ptr %dp to i64\n  %rv = call fastcc { i64, i64, i64 } ${ret_sym}(i64 %di, i64 %len, i64 %cap) noinline\n  %rw0 = extractvalue { i64, i64, i64 } %rv, 0\n  %rw1 = extractvalue { i64, i64, i64 } %rv, 1\n  %rw2 = extractvalue { i64, i64, i64 } %rv, 2\n${pack_str}  br label %done\ndone:\n  ret void\n}\n\n"
                 glue_fn(mut out, mut memo, glue_ptr_nocap_head("__blood_retain_${tag}", "alwaysinline "), [ret_sym], ret_body)
             }
-            if glue_has(need, GLUE_REHOME) { write_str_rehome(mut out, mut memo, tag) }
-            if glue_has(need, GLUE_DROP) {
+            if need.contains(.Rehome) { write_str_rehome(mut out, mut memo, tag) }
+            if need.contains(.Drop) {
                 let rel_sym = rt_symbol_in(m, memo, "std.rt.str_free_val")?
                 let drop_guard: str = ""
                 push_str_cap_guard_ir(mut drop_guard, pf, "%p", sty, ci, GlueOp.Drop, StrCapGuardStyle.Glue, "free_blk", "done")
@@ -450,7 +450,7 @@ priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, i
         }
         _ => {
             write_composite_glue(mut out, m, mut memo, ids, mut index, ty, tag, node, need, mut seen, mut spill)?
-            if glue_has(need, GLUE_REHOME) && holds_inline_str(m, ty, mut memo.abi) { write_composite_rehome(mut out, m, mut memo, ids, mut index, ty, tag, node)? }
+            if need.contains(.Rehome) && holds_inline_str(m, ty, mut memo.abi) { write_composite_rehome(mut out, m, mut memo, ids, mut index, ty, tag, node)? }
         }
     }
 }
@@ -581,15 +581,15 @@ priv const CHANNEL_OUT_BUF_OFFSET: u64 = CHANNEL_IN_BUF_OFFSET + CHANNEL_BUF_HAN
 /// Glue for `RuntimeCell`: `Shared`, `Channel` and `Sink` share an atomic refcount at `cell + 0`;
 /// `SlabArena` is affine/unique (not refcounted, freed once via `std.rt.slab_free`), so an
 /// unexpected retain traps rather than silently duplicating ownership and double-freeing the chain.
-priv fn write_runtime_cell_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, tag: str, kind: RuntimeCellKind, elem: u32, need: GlueMask, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+priv fn write_runtime_cell_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, tag: str, kind: RuntimeCellKind, elem: u32, need: std.Flags8<TypeGlueOp>, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
     let pb = ptr_bytes(memo.abi.ptr)
     check_type_ids_with_seen(m, mut memo.abi, elem, "runtime cell element", mut seen, mut spill)?
     if kind is RuntimeCellKind.SlabArena {
-        if glue_has(need, GLUE_RETAIN) {
+        if need.contains(.Retain) {
             glue_fn(mut out, mut memo, glue_ptr_nocap_head("__blood_retain_${tag}", "cold noreturn noinline "), ["@_exit"],
                 "entry:\n  call void @_exit(i32 101)\n  unreachable\n}\n\n")
         }
-        if glue_has(need, GLUE_DROP) {
+        if need.contains(.Drop) {
             let slab_sym = rt_symbol_in(m, memo, "std.rt.slab_free")?
             let slab_body: str = "entry:\n  %head = load ptr, ptr %p, align $pb\n  %null = icmp eq ptr %head, null\n  br i1 %null, label %done, label %free\nfree:\n  %hi = ptrtoint ptr %head to i64\n  call fastcc i8 ${slab_sym}(i64 %hi)\n  br label %done\ndone:\n  ret void\n}\n\n"
             glue_fn(mut out, mut memo, glue_ptr_nocap_head("__blood_drop_${tag}", "inlinehint "), [slab_sym], slab_body)
@@ -598,11 +598,11 @@ priv fn write_runtime_cell_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMe
     }
     let owned = require_owns_buf(m, elem, mut memo.abi, "runtime cell element")?
     let elem_esa: TypeLayout = layout_or_gap(m, mut memo.abi, elem, "runtime cell element")?
-    if glue_has(need, GLUE_RETAIN) {
+    if need.contains(.Retain) {
         glue_fn(mut out, mut memo, glue_ptr_nocap_head("__blood_retain_${tag}", "inlinehint "), [],
             "entry:\n  %cell = load ptr, ptr %p, align $pb\n  %null = icmp eq ptr %cell, null\n  br i1 %null, label %done, label %inc\ninc:\n  %prev = atomicrmw add ptr %cell, i64 1 monotonic, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
     }
-    if !glue_has(need, GLUE_DROP) { return }
+    if !need.contains(.Drop) { return }
     // `Shared.new` boxes its payload with `std.rt.cell_alloc_aligned`. The payload offset
     // (`std.rt.shared_off_for`), the alignment at which the cell is malloc's own block
     // (`std.rt.cell_is_direct`) and the word that keeps malloc's base (`std.rt.CELL_BASE_WORD`) are
@@ -929,14 +929,14 @@ priv fn write_specialized_box_tree_drop(
 priv fn write_box_type_glue_in(
     mut out: GlueOut, m: BirModule, mut memo: EmitMemo,
     ids: Vec<u32>, mut index: GlueIndex,
-    ty: u32, tag: str, elem: u32, need: GlueMask,
+    ty: u32, tag: str, elem: u32, need: std.Flags8<TypeGlueOp>,
     mut seen: Vec<u32>, mut spill: SpillU32Set,
 ) fails { BodyGap } {
     check_type_ids_with_seen(m, mut memo.abi, elem, "box element", mut seen, mut spill)?
     let owned = require_owns_buf(m, elem, mut memo.abi, "box element")?
     let esa: TypeLayout = layout_or_gap(m, mut memo.abi, elem, "box element")?
-    let need_ret = glue_has(need, GLUE_RETAIN)
-    let need_drop = glue_has(need, GLUE_DROP)
+    let need_ret = need.contains(.Retain)
+    let need_drop = need.contains(.Drop)
     if !need_ret && !need_drop { return }
     let sz = esa.size
     let copy_align: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
@@ -1019,24 +1019,19 @@ priv fn write_box_type_glue_in(
         "entry:\n${load_raw64}  %null = icmp eq i64 %raw64, 0\n  br i1 %null, label %done, label %chk\nchk:\n  %tk = and i64 %raw64, 1\n  %cln = and i64 %raw64, -2\n  %live = icmp eq i64 %tk, 0\n  br i1 %live, label %drop_el, label %free_blk\ndrop_el:\n  %cptr = inttoptr i64 %cln to ptr\n  call void @__blood_drop_${etag}(ptr nonnull %cptr)\n  br label %free_blk\nfree_blk:\n  call fastcc i8 ${free_sym}(i64 %cln, i64 ${box_cap}, i64 ${sz})\n  br label %done\ndone:\n  ret void\n}\n\n",
     )
 }
-priv fn write_composite_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, ty: u32, tag: str, node: BirTypeNode, need: GlueMask, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
+priv fn write_composite_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, ty: u32, tag: str, node: BirTypeNode, need: std.Flags8<TypeGlueOp>, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
     check_type_ids_with_seen(m, mut memo.abi, ty, "composite glue", mut seen, mut spill)?
     let _ = layout_or_gap(m, mut memo.abi, ty, "composite glue")?
     if !(node is BirTypeNode.Array || node is BirTypeNode.Tuple || node is BirTypeNode.Struct || node is BirTypeNode.Enum) {
         fail BodyGap { reason: "non-owning type glue" }
     }
-    if node is BirTypeNode.Struct { def } {
-        if memo_struct_row(memo.abi, def) is Option.Some(srow) {
-            let sd = m.structs[srow.to_u64()]
-            if std_box_fields_elem(sd.fields, sd.field_ranges, m.types) is Option.Some(elem_ty) {
-                write_box_type_glue_in(mut out, m, mut memo, ids, mut index, ty, tag, elem_ty, need, mut seen, mut spill)?
-                return
-            }
-        }
+    if memo_std_box_elem(m, memo.abi, ty) is Option.Some(elem_ty) {
+        write_box_type_glue_in(mut out, m, mut memo, ids, mut index, ty, tag, elem_ty, need, mut seen, mut spill)?
+        return
     }
     for gop in [GlueOp.Retain, GlueOp.Drop] {
-        let bit = match gop { GlueOp.Retain => GLUE_RETAIN, GlueOp.Drop => GLUE_DROP }
-        if !glue_has(need, bit) { continue }
+        let bit = match gop { GlueOp.Retain => TypeGlueOp.Retain, GlueOp.Drop => TypeGlueOp.Drop }
+        if !need.contains(bit) { continue }
         let op = glue_op_name(gop)
         let sym = "__blood_${op}_${tag}"
         let esc = glue_op_escape(m, mut memo.abi, ty, gop)
