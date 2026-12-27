@@ -108,7 +108,7 @@ priv fn nfa_byte_classes(nfa: NfaBuilder, n_nfa: u64) -> ([u8; 256], [u8; 256], 
             } else {
                 let dup: bool = for k in 0..seen_bms.len() {
                     let o: [u64; 4] = seen_bms[k];
-                    if bm_eq(o, bm) {
+                    if bm4_eq(o, bm) {
                         break true
                     };
                 } else { false };

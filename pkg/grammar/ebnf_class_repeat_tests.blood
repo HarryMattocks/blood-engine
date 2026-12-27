@@ -62,7 +62,7 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
     assert vh != 0
     defer impl_vocab_free(vh)
 
-    // Disjoint/fixed/unreachable/dead-cycle stay deterministic; nullable/multi-hop/trie overlap.
+    // Disjoint/fixed/unreachable stay deterministic; cycles and nullable/multi-hop/trie overlap.
     let fork_cases: [([u8], u32); 12] = [
         (b"root ::= [a-z]+ \",\" [a-z]+", 0),
         (b"root ::= [a-z]{3} \"abc\"", 0),
@@ -71,7 +71,7 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
         (b"root ::= [a-z]+ (\",\" | \";\")", 0),
         (b"root ::= [a-z]+ \"a\"{0} \",\"", 0),
         (b"root ::= [a-z]+\nunused ::= [a-z]+ \"end\"", 0),
-        (b"root ::= [a-z]+ a \"z\"\na ::= b\nb ::= a", 0),
+        (b"root ::= [a-z]+ a \"z\"\na ::= b\nb ::= a", 1),
         (b"root ::= [a]* \"\" [a]*", 0),
         (b"root ::= a \"end\"\na ::= b\nb ::= [a-z]+", 1),
         (b"root ::= [a-z]+ r \"z\"\nr ::= s\ns ::= \"\"", 1),
@@ -134,10 +134,16 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
         }
     }
 
-    // External continuation PCs: PC_END is conservative; structural tags and sequences stay exact.
+    // External continuation PCs: PC_END and unpatched Inst.End are conservative; tags stay exact.
     let b_esc = new_builder(1, DIALECT_XGRAMMAR, 0)
     assert compile_ebnf_into_builder(mut b_esc, b"root ::= [a-z]+", "root", PC_END) is .Some
     assert b_esc.has_forks
+
+    let b_unp = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let stub = emit_inst(mut b_unp, Inst.End)
+    let call_stub = emit_inst(mut b_unp, Inst.Call { callee: stub, ret: PC_EOF })
+    assert compile_ebnf_into_builder(mut b_unp, b"root ::= [a-z]+", "root", call_stub) is .Some
+    assert b_unp.has_forks
 
     let seq_head = "{\"type\":\"structural_tag\",\"format\":{\"type\":\"sequence\",\"elements\":["
     let elem_a = "{\"type\":\"ebnf_grammar\",\"ebnf_grammar\":\"root ::= [a]+\"}"
@@ -162,4 +168,25 @@ test "ebnf class repetition folds equivalent runs and preserves determinism" {
             ebnf_rep_t_assert_accept_complete(mh, good, 1)
         }
     }
+
+    // Deep rule chain plus wide class sequence stays exact below the work cap; oversized
+    // ChoiceTrie hits EBNF_OVERLAP_WORK_LIMIT and conservatively enables forks.
+    let wide = std.bytes.Bytes.new()
+    wide.push_str("root ::= [x]+")
+    for i in 0..441u64 { wide.push_str(" c$i") }
+    for _ in 0..30000u64 { wide.push_str(" [a][b]") }
+    wide.push_str("\n")
+    for i in 0..440u64 { wide.push_str("c$i ::= c${i + 1}\n") }
+    wide.push_str("c440 ::= \"z\"\n")
+    let gh_wide = ebnf_rep_t_compile(vh, wide.view_of())
+    defer impl_grammar_free(gh_wide)
+    assert impl_grammar_has_forks(gh_wide) == 0
+
+    let big_trie = std.bytes.Bytes.new()
+    big_trie.push_str("root ::= [a]+ (\"")
+    for _ in 0..140000u64 { big_trie.push_byte('b') }
+    big_trie.push_str("\" | \"c\")\n")
+    let gh_trie = ebnf_rep_t_compile(vh, big_trie.view_of())
+    defer impl_grammar_free(gh_trie)
+    assert impl_grammar_has_forks(gh_trie) == 1
 }

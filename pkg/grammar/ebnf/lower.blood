@@ -114,7 +114,7 @@ priv fn ebnf_is_trivial_empty(ast: EbnfAst, node_id: u32) -> bool {
 /// Merges two adjacent runs of the same single-byte bitmap when bounds fit in `MAX_BOUND_VAL`.
 @inline
 priv fn ebnf_merge_class_run(a: EbnfClassRun, b: EbnfClassRun) -> Option<EbnfClassRun> {
-    if !bm_eq(a.bm, b.bm) { return .None }
+    if !bm4_eq(a.bm, b.bm) { return .None }
     let lo = a.qmin.to_u64() + b.qmin.to_u64()
     if lo > MAX_BOUND_VAL { return .None }
     let hi = if a.qmax == NO_BOUND || b.qmax == NO_BOUND {
@@ -185,11 +185,15 @@ priv fn ebnf_fold_rep_run(inner: EbnfClassRun, qmin: u32, qmax: u32) -> Option<E
     .Some(EbnfClassRun { bm: inner.bm, qmin: lo.to_u32(), qmax: hi })
 }
 
-/// Computes the shared per-node single-class run table iteratively in linear time so lowering and
-/// `ebnf_node_summary` agree on every node in O(1) regardless of rule-chain depth or declaration
-/// order. Active nodes are marked `.Visiting` so cycles and pure empty subtrees stay `.None`.
-priv fn ebnf_compute_node_runs(ast: EbnfAst) -> Vec<Option<EbnfClassRun>> {
+/// Computes the per-node single-class run table iteratively in linear time for O(1) lookup during
+/// lowering regardless of rule-chain depth or declaration order. Active nodes are marked
+/// `.Visiting` so cycles and pure empty subtrees stay `.NotRun`.
+priv fn ebnf_compute_node_runs(ast: EbnfAst) -> Vec<EbnfRunState> {
     let n = ast.nodes.len()
+    let has_bm = for nd in ast.nodes {
+        if nd is .Bitmap { utf8_dot: false, .. } { break true }
+    } else { false }
+    if !has_bm { return Vec.filled<EbnfRunState>(n, .NotRun) }
     let states = Vec.filled<EbnfRunState>(n, .Unvisited)
     let stack = std.VecDeque.new<(u32, u32)>()
     for start in 0..n {
@@ -285,9 +289,7 @@ priv fn ebnf_compute_node_runs(ast: EbnfAst) -> Vec<Option<EbnfClassRun>> {
             }
         }
     }
-    let out: Vec<Option<EbnfClassRun>> = Vec.with_capacity<Option<EbnfClassRun>>(n)
-    for s in states { out.push(if s is .Run(run) { .Some(run) } else { .None }) }
-    out
+    states
 }
 
 /// Emit bytecode for a character-class or UTF-8 `.` / `[^...]` bitmap ending at `next_pc`.
@@ -333,7 +335,7 @@ priv fn lower_ebnf_node(
     mut b: Builder,
     ast: EbnfAst,
     rule_entry_pcs: [u32],
-    node_runs: [Option<EbnfClassRun>],
+    node_runs: [EbnfRunState],
     node_id: u32,
     next_pc: u32,
 ) -> Option<u32> {
@@ -352,7 +354,7 @@ priv fn lower_ebnf_node_inner(
     mut b: Builder,
     ast: EbnfAst,
     rule_entry_pcs: [u32],
-    node_runs: [Option<EbnfClassRun>],
+    node_runs: [EbnfRunState],
     node_id: u32,
     next_pc: u32,
 ) -> Option<u32> {
@@ -383,7 +385,8 @@ priv fn lower_ebnf_node_inner(
                 i -= 1
                 let child_id = ast.child_lists[off.to_u64() + i]
                 if ebnf_is_trivial_empty(ast, child_id) { continue }
-                let run_opt = node_runs[child_id.to_u64()]
+                let run_opt: Option<EbnfClassRun> =
+                    if node_runs[child_id.to_u64()] is .Run(r) { .Some(r) } else { .None }
                 if ebnf_push_pending_run(mut pending, run_opt) is .Some(prev) {
                     cur_next = emit_ebnf_class_run(mut b, prev, cur_next)
                 }
@@ -449,7 +452,7 @@ priv fn lower_ebnf_node_inner(
             if qmax == 0u32 { return .Some(next_pc) };
 
             // Fast path: contiguous single-byte class repetition -> one `Inst.PatSeg`.
-            if node_runs[node_id.to_u64()] is .Some(run) {
+            if node_runs[node_id.to_u64()] is .Run(run) {
                 return .Some(emit_ebnf_class_run(mut b, run, next_pc))
             }
             if ast.nodes[child.to_u64()] is .Bitmap { bm, utf8_dot } {
@@ -615,6 +618,7 @@ priv fn compile_ebnf_into_builder(
         if start_rule < 0i32 { start_rule = 0i32; };
     };
 
+    let inst_base = b.insts.len()
     let n_rules: u64 = ast.rule_names.len();
     let rule_entry_pcs: Vec<u32> = Vec.with_capacity<u32>(n_rules);
     for _ in 0..n_rules {
@@ -632,7 +636,7 @@ priv fn compile_ebnf_into_builder(
 
     if b.err_code == 0 && !b.has_forks
         && ebnf_patseg_overlaps_follow(
-            b, ast, node_runs.view_of(), start_rule.to_u64(), next_pc,
+            b, inst_base, n_rules, start_rule.to_u64(), next_pc,
         ) is .Overlap
     {
         b.has_forks = true
