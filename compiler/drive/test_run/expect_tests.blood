@@ -180,9 +180,9 @@ test "expect_rewrite_source handles multi-parameter generic type args and preser
         "    std.test.expect(for x: Result<u64, u32> in xs { if x is .Ok(_) { break \"hit\" } } else { \"miss\" }, \"stale13\")",
         "    std.test.expect(run(v) |x: Result<u64, u32>| { if x is .Ok(_) { \"hit\" } else { \"miss\" } }, \"stale14\")",
         "    std.test.expect(pair_tag<u64, str>(1u64, \"x\"), \"a\", \"b\")",
-        "    expect(true < a, b > (c), \"stale\")",
-        "    expect(.A < b, c > (d), \"stale\")",
-        "    expect(a, (\"stale\"))",
+        "    std.test.expect(true < a, b > (c), \"stale\")",
+        "    std.test.expect(.A < b, c > (d), \"stale\")",
+        "    std.test.expect(a, (\"stale\"))",
         "}",
         "",
     ], "\n")
@@ -231,9 +231,9 @@ test "expect_rewrite_source handles multi-parameter generic type args and preser
         "    std.test.expect(for x: Result<u64, u32> in xs { if x is .Ok(_) { break \"hit\" } } else { \"miss\" }, \"ok13\")",
         "    std.test.expect(run(v) |x: Result<u64, u32>| { if x is .Ok(_) { \"hit\" } else { \"miss\" } }, \"ok14\")",
         "    std.test.expect(pair_tag<u64, str>(1u64, \"x\"), \"a\", \"b\")",
-        "    expect(true < a, b > (c), \"stale\")",
-        "    expect(.A < b, c > (d), \"stale\")",
-        "    expect(a, (\"stale\"))",
+        "    std.test.expect(true < a, b > (c), \"stale\")",
+        "    std.test.expect(.A < b, c > (d), \"stale\")",
+        "    std.test.expect(a, (\"stale\"))",
         "}",
         "",
     ], "\n")
@@ -241,7 +241,7 @@ test "expect_rewrite_source handles multi-parameter generic type args and preser
 }
 
 test "expect_rewrite_source ignores expect in comments/strings and refuses ambiguous or non-plain args" {
-    let src = "namespace app;\ntest \"b\" {\n    // expect(x, \"c\")\n    let s = \"expect(x, \\\"s\\\")\"\n    expect(a, \"1\"); expect(b, \"2\")\n    expect(a, \"hi $$name\")\n    expect(a, want_var)\n    expect(a, b\"bytes\")\n    expect(a, \"x\" + \"y\")\n    my_expect(a, \"no\"); expect (a, \"real\") // expect(a, \"cmt\")\n    expect(a, c\"cstr\")\n    expect(a, tag\"tagged\")\n    expect(a, \"\"\"\n        hi $$name\n        \"\"\")\n}\n"
+    let src = "namespace app;\ntest \"b\" {\n    // std.test.expect(x, \"c\")\n    let s = \"std.test.expect(x, \\\"s\\\")\"\n    std.test.expect(a, \"1\"); std.test.expect(b, \"2\")\n    std.test.expect(a, \"hi $$name\")\n    std.test.expect(a, want_var)\n    std.test.expect(a, b\"bytes\")\n    std.test.expect(a, \"x\" + \"y\")\n    my_expect(a, \"no\"); std.test.expect (a, \"real\") // std.test.expect(a, \"cmt\")\n    std.test.expect(a, c\"cstr\")\n    std.test.expect(a, tag\"tagged\")\n    std.test.expect(a, \"\"\"\n        hi $$name\n        \"\"\")\n}\n"
     // Lines: 3=comment, 4=string, 5=two calls, 6=interpolated, 7=var, 8=bytes, 9=expr,
     // 10=comment+real, 11=cstr, 12=tagged, 13=interpolated block.
     let edits = expect_plan_records([
@@ -259,15 +259,125 @@ test "expect_rewrite_source ignores expect in comments/strings and refuses ambig
     ], []).edits
     let rw = expect_rewrite_source("t.blood", src, edits)
     assert rw.updated == 1u64 && rw.warnings.len() == 10u64
-    assert rw.text.contains("my_expect(a, \"no\"); expect (a, \"updated\") // expect(a, \"cmt\")")
-    assert rw.text.contains("// expect(x, \"c\")")
-    assert rw.text.contains("expect(a, \"1\"); expect(b, \"2\")")
-    assert rw.text.contains("expect(a, \"hi $$name\")")
-    assert rw.text.contains("expect(a, want_var)")
-    assert rw.text.contains("expect(a, b\"bytes\")")
-    assert rw.text.contains("expect(a, c\"cstr\")")
-    assert rw.text.contains("expect(a, tag\"tagged\")")
+    assert rw.text.contains("my_expect(a, \"no\"); std.test.expect (a, \"updated\") // std.test.expect(a, \"cmt\")")
+    assert rw.text.contains("// std.test.expect(x, \"c\")")
+    assert rw.text.contains("std.test.expect(a, \"1\"); std.test.expect(b, \"2\")")
+    assert rw.text.contains("std.test.expect(a, \"hi $$name\")")
+    assert rw.text.contains("std.test.expect(a, want_var)")
+    assert rw.text.contains("std.test.expect(a, b\"bytes\")")
+    assert rw.text.contains("std.test.expect(a, c\"cstr\")")
+    assert rw.text.contains("std.test.expect(a, tag\"tagged\")")
     assert rw.text.contains("        hi $$name\n")
+}
+
+test "expect_rewrite_source matches only std.test.expect callees on the same line" {
+    // (ns, stmt, got, encoded): replaces only the single `OLD` marker on line 3.
+    let ok_stmts: Vec<(str, str, str, str)> = [
+        ("app", "std.r#test.expect(p.expect(\"id\"), \"OLD\")", "ok:id", "ok:id"),
+        ("app", "std.r#test.expect(expect(\"id\"), \"OLD\")", "free:id", "free:id"),
+        ("app", "let x = p.expect(\"a\", \"b\"); std.test.expect(x, \"OLD\"); let y = expect(\"c\", \"d\")", "new", "new"),
+        ("app", "std.test.expect(expect(\"a\", \"b\"), r#\"OLD\"#)", "v\"1", "v\"1"),
+        ("app", "std.test.expect(foo().expect(\"a\", \"b\"), \"OLD\")", "new", "new"),
+        ("app", "std.test.expect(foo.std.test.expect(\"a\", \"b\"), \"OLD\")", "new", "new"),
+        ("app", "std.test.expect(std.other.expect(\"a\", \"b\"), \"OLD\")", "new", "new"),
+        ("app", "std.test.expect(std.test<u64>.expect(\"a\", \"b\"), \"OLD\")", "new", "new"),
+        ("app", "std.test.expect(std.test.expect<u64>(a, \"b\"), \"OLD\")", "new", "new"),
+        ("app", "std.test.expect(r#test.expect(\"a\", \"b\"), \"OLD\")", "new", "new"),
+        ("app", "std.testing.expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("app", "(std.test.expect)(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("app", "(std.test).expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("app", "std@#1234.test.expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("app", "let s = \"std.test.expect(\\\"x\\\", \\\"y\\\")\"; std.test.expect(s, \"OLD\") // expect(z, \"c\")", "a\"b", "a\\\"b"),
+        ("std.r#test", "expect (p.expect(\"id\"), \"OLD\") // expect(z, \"c\")", "new", "new"),
+        ("std.r#test", "r#expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("std.r#test", "expect@#1234(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("std.r#test", "std.test.expect(expect(\"id\"), \"OLD\")", "new", "new"),
+        ("std.r#test", "std.test.expect(expect<u64>(a, \"b\"), \"OLD\")", "new", "new"),
+        ("std.testing", "expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("std", "r#test.expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("std", "testing.expect(p.expect(\"id\"), \"OLD\")", "new", "new"),
+        ("std", "std.test.expect(r#test.expect(\"id\"), \"OLD\")", "new", "new"),
+    ]
+    for (ns, stmt, got, enc) in ok_stmts {
+        let src = "namespace ${ns}\ntest \"t\" {\n    ${stmt}\n}\n"
+        let rw = expect_rewrite_source("t.blood", src, [ExpectRecord { file: "t.blood", line: 3, got: got.clone() }])
+        assert rw.updated == 1 && rw.warnings.len() == 0 && rw.text == src.replace("OLD", enc)
+        let _ = blood.resolve.parse_for_path("t.blood", rw.text)?
+    }
+
+    // (file, default_ns, src, line, got, encoded): CRLF, ns switch, implicit `std`, `bind_ns`, EOF, multiline.
+    let ok_files: Vec<(str, str, str, u64, str, str)> = [
+        ("t.blood", "", "namespace app\r\ntest \"t\" {\r\n    std.r#test\r\n        .expect(p.expect(\"id\"), \"\"\"\r\n            OLD\r\n            \"\"\")\r\n}\r\n", 4, "p\nq", "p\r\n            q"),
+        ("t.blood", "", "namespace app\ntest \"a\" {}\nnamespace std.r#test\ntest \"b\" {\n    expect(p.expect(\"id\"), \"OLD\")\n}\n", 5, "new", "new"),
+        ("std/snap_tests.blood", "", "test \"t\" {\n    r#test.expect(p.expect(\"id\"), \"OLD\")\n}\n", 2, "new", "new"),
+        ("src/snap_tests.blood", "std", "test \"t\" {\n    r#test.expect(p.expect(\"id\"), \"OLD\")\n}\n", 2, "new", "new"),
+        ("src/snap_tests.blood", "std", "namespace app\ntest \"t\" {\n    std.test.expect(r#test.expect(\"a\", \"b\"), \"OLD\")\n}\n", 3, "new", "new"),
+        ("t.blood", "std", "namespace std\npub fn std.r#test.check(x: str) {\n    expect(p.expect(\"id\"), \"OLD\")\n}\n", 3, "new", "new"),
+        ("t.blood", "", "namespace app; test \"t\" { std.test.expect((std.test.expect<u64>)(a, \"b\"), \"OLD\") }", 1, "new", "new"),
+        ("t.blood", "", "namespace app\ntest \"t\" {\n    provide { L } {\n        std.test.expect(p.expect(\"id\"), \"OLD\")\n    }\n}\n", 4, "new", "new"),
+        ("t.blood", "", "namespace app\ntest \"t\" {\n    std.test.expect(x, \"OLD\"); std.test.expect_at(\n        \"new\", \"old\", std.dbg_site())\n}\n", 3, "new", "new"),
+    ]
+    for (file, default_ns, src, line, got, enc) in ok_files {
+        let rw = expect_rewrite_source(file, src, [ExpectRecord { file: file.clone(), line, got: got.clone() }], default_ns)
+        assert rw.updated == 1 && rw.warnings.len() == 0 && rw.text == src.replace("OLD", enc)
+        let _ = blood.resolve.parse_for_path(file, rw.text, default_ns)?
+    }
+
+    // (default_ns, src, line, want_found): non-snapshot calls alone and ambiguous same-line calls skip.
+    let skip_cases: Vec<(str, str, u64, u64)> = [
+        ("", "namespace app\ntest \"t\" {\n    p.expect(\"msg\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"t\" {\n    p.expect(\"msg\", \"old\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"t\" {\n    expect(\"msg\", \"old\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"std.test.t\" {\n    expect(\"msg\", \"old\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"t\" {\n    std.test<u64>.expect(a, \"old\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect<u64>(a, \"old\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"t\" {\n    (std.test.expect<u64>)(a, \"old\")\n}\n", 3, 0),
+        ("", "namespace std.r#test\ntest \"t\" {\n    expect<u64>(a, \"old\")\n}\n", 3, 0),
+        ("", "namespace std\npriv fn std.r#test.check(x: str) {\n    expect(x, \"old\")\n}\n", 3, 0),
+        ("std", "namespace app\ntest \"t\" {\n    r#test.expect(a, \"old\")\n}\n", 3, 0),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect(a, \"old\")\n}\n", 0, 0),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect(a, \"old\")\n}\n", 99, 0),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect(a, \"1\"); std.r#test.expect(b, \"2\")\n}\n", 3, 2),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect(a, \"1\"); std.testing.expect(b, \"2\")\n}\n", 3, 2),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect(\"ok\", \"ok\"); (std.test.expect)(expect(\"new\"), \"old\")\n}\n", 3, 2),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect({ std.test.expect(a, \"1\"); \"x\" }, \"2\")\n}\n", 3, 2),
+        ("", "namespace app\ntest \"t\" {\n    std.test.expect(a, want_var); std.test.expect(b, \"old\")\n}\n", 3, 2),
+        ("", "namespace std\ntest \"t\" {\n    r#test.expect(a, \"1\"); std.test.expect(b, \"2\")\n}\n", 3, 2),
+        ("std", "test \"t\" {\n    std.test.expect(\"ok\", \"ok\"); r#test.expect(\"new\", \"old\")\n}\n", 2, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    expect(a, \"1\"); std.test.expect(b, \"2\")\n}\n", 3, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    std.test.expect(\"ok\", \"ok\"); r#expect(expect(\"new\"), \"old\")\n}\n", 3, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    std.test.expect(\"ok\", \"ok\"); (expect)(expect(\"new\"), \"old\")\n}\n", 3, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    std.test.expect(\"ok\", \"ok\"); expect@#1234(expect(\"new\"), \"old\")\n}\n", 3, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    std.test.expect(expect(\"a\", \"b\"), \"old\")\n}\n", 3, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    std.test.expect(expect(\"id\"), \"1\"); std.test.expect(b, \"2\")\n}\n", 3, 2),
+        ("", "namespace std.r#test\ntest \"t\" {\n    expect(\"a\"); expect(\"b\")\n}\n", 3, 2),
+    ]
+    for (default_ns, src, line, want_found) in skip_cases {
+        let rw = expect_rewrite_source("src/t.blood", src, [ExpectRecord { file: "src/t.blood", line, got: "nope" }], default_ns)
+        assert rw.updated == 0 && rw.text == src
+            && rw.warnings == ["expect update skipped: expected 1 `expect(...)` call on src/t.blood:${line}, found ${want_found}"]
+    }
+
+    // Malformed `ExpectArgsError` calls and competing `expect_at` / `provide` origins fail closed.
+    let at_why = "ambiguous `expect(...)` site on t.blood:3: shares line with `expect_at(...)` site"
+    let prov_why = "ambiguous `expect(...)` site on t.blood:3: shares line with `provide` (layer steps can emit markers here)"
+    let refused: Vec<(str, u64, str)> = [
+        ("namespace app\ntest \"t\" {\n    std.test.expect(a, .{})\n}\n", 3, "`content` argument on t.blood:3 is not a string literal"),
+        ("namespace app\ntest \"t\" {\n    std.test.expect(a, wrong: \"old\")\n}\n", 3, "unexpected labeled argument `wrong:` in `expect(...)` on t.blood:3"),
+        ("namespace app\ntest \"t\" {\n    std.test.expect(got: a, wrong: \"old\")\n}\n", 3, "unexpected labeled argument `wrong:` in `expect(...)` on t.blood:3"),
+        ("namespace app\ntest \"t\" {\n    (std.test.expect)(\"old\", \"old\"); std.test.expect_at(\"new\", \"old\", std.dbg_site())\n}\n", 3, at_why.clone()),
+        ("namespace app\ntest \"t\" {\n    std.test.expect(expect(\"old\"), \"old\"); (std.testing.expect_at)(\"new\", \"old\", std.dbg_site())\n}\n", 3, at_why.clone()),
+        ("namespace app\ntest \"t\" {\n    std.test.expect_at(\n        \"new\",\n        \"old\",\n        std.dbg_site()); std.test.expect(\"old\", \"old\")\n}\n", 6, at_why.replace(":3:", ":6:")),
+        ("namespace std.r#test\ntest \"t\" {\n    expect(\"old\", \"old\"); expect_at(\"new\", \"old\", std.dbg_site())\n}\n", 3, at_why),
+        ("namespace app\ntest \"t\" {\n    provide { Located } { (std.test.expect)(\"old\", \"old\"); let _ = Probe.value() }\n}\n", 3, prov_why.clone()),
+        ("namespace app\ntest \"t\" {\n    provide { Located } { std.test.expect(expect(\"old\"), \"old\") }\n}\n", 3, prov_why.clone()),
+        ("namespace app\ntest \"t\" provide { Located } { std.test.expect(\"old\", \"old\") }\n", 2, prov_why.replace(":3:", ":2:")),
+        ("namespace app\ntest \"t\" {\n    std.test.expect(provide { Located } { \"old\" }, \"old\")\n}\n", 3, prov_why),
+    ]
+    for (src, line, why) in refused {
+        let rw = expect_rewrite_source("t.blood", src, [ExpectRecord { file: "t.blood", line, got: "new" }])
+        assert rw.updated == 0 && rw.text == src && rw.warnings == ["expect update skipped: ${why}"]
+    }
 }
 
 test "expect_rewrite_source updates block and raw string literals in place and round-trips" {
@@ -353,10 +463,10 @@ test "expect_rewrite_source updates block and raw string literals in place and r
     let _ = blood.parse_lex(rw.text)?
 
     // CRLF block string preserves CRLF line endings while decoding to LF.
-    let crlf_src = "test \"c\" {\r\n    expect(x, \"\"\"\r\n        old\r\n        \"\"\")\r\n}\r\n"
+    let crlf_src = "test \"c\" {\r\n    std.test.expect(x, \"\"\"\r\n        old\r\n        \"\"\")\r\n}\r\n"
     let crlf_rw = expect_rewrite_source("c.blood", crlf_src, [ExpectRecord { file: "c.blood", line: 2, got: "p\nq" }])
     assert crlf_rw.updated == 1 && crlf_rw.warnings.len() == 0
-    assert crlf_rw.text == "test \"c\" {\r\n    expect(x, \"\"\"\r\n        p\r\n        q\r\n        \"\"\")\r\n}\r\n"
+    assert crlf_rw.text == "test \"c\" {\r\n    std.test.expect(x, \"\"\"\r\n        p\r\n        q\r\n        \"\"\")\r\n}\r\n"
 
     // Block-string margin expansion is bounded against PKG_MANIFEST_MAX_BYTES before allocation,
     // and exact-boundary budgets pass at N and fail at N - 1 (including escape expansion).
@@ -367,7 +477,7 @@ test "expect_rewrite_source updates block and raw string literals in place and r
     assert expect_format_block_str("\x01", "  ", "\n", esc_block.len() - 1) is .None
     assert expect_format_block_str("\x01", "  ", "\n", esc_block.len()) == .Some(esc_block)
     let big_margin = std.text.repeat(" ", 65_536)
-    let big_src = "test \"q\" {\n    expect(x, \"\"\"\n${big_margin}\"\"\")\n}\n"
+    let big_src = "test \"q\" {\n    std.test.expect(x, \"\"\"\n${big_margin}\"\"\")\n}\n"
     let many_lines = std.text.repeat("x\n", 65_536)
     let big_rw = expect_rewrite_source("q.blood", big_src, [ExpectRecord { file: "q.blood", line: 2, got: many_lines }])
     assert big_rw.updated == 0 && big_rw.text == big_src
@@ -894,7 +1004,7 @@ test "k2_apply_expect_updates keeps skipped-site count separate from uncertain f
         let src = std.text.join([
             "namespace app;",
             "test \"t\" {",
-            "    expect(a, want_var)",
+            "    std.test.expect(a, want_var)",
             "    std.test.expect(x, \"old\")",
             "}",
             "",
@@ -902,7 +1012,7 @@ test "k2_apply_expect_updates keeps skipped-site count separate from uncertain f
         let ext = std.text.join([
             "namespace app;",
             "test \"t\" {",
-            "    expect(a, want_var)",
+            "    std.test.expect(a, want_var)",
             "    std.test.expect(x, \"ext\")",
             "}",
             "",
@@ -916,6 +1026,7 @@ test "k2_apply_expect_updates keeps skipped-site count separate from uncertain f
         let receipt = K2Receipt {
             ok: true,
             sealed_files: .Some(move pinned),
+            sealed_default_ns: expect_one_ns("t.blood", ""),
             choices: [eu_choice("app.t", .Failed, err_txt, "", .None)],
         }
         let disk = blood.drive_core.system_disk()
@@ -1068,6 +1179,7 @@ test "k2_apply_expect_updates skips store sync under read_only_store" {
             ok: false,
             exit_code: 1,
             sealed_files: .Some(move pinned),
+            sealed_default_ns: expect_one_ns("t.blood", ""),
             choices: [eu_choice("app.t", .Failed, err_txt, "", .None)],
         }
         let disk = blood.drive_core.system_disk()
@@ -1116,6 +1228,7 @@ test "k2_apply_expect_updates fails closed on non-system disks without touching 
             ok: false,
             exit_code: 1,
             sealed_files: .Some(move pinned),
+            sealed_default_ns: expect_one_ns("t.blood", ""),
             choices: [eu_choice("app.t", .Failed, err_txt, "", .None)],
         }
         let lib = QueryStd {}
@@ -1133,5 +1246,41 @@ test "k2_apply_expect_updates fails closed on non-system disks without touching 
         let joined = std.text.join(receipt.expect_notes, "\n")
         assert joined.contains("expect update skipped t.blood: refused to write (non-system disk)")
         assert !joined.contains("updated 1 expect snapshot(s)")
+    }
+}
+
+priv fn expect_one_ns(rel: str, ns: str) -> Option<Map<str, str>> {
+    let m: Map<str, str> = Map.new()
+    m.insert(rel.clone(), ns.clone())
+    .Some(move m)
+}
+
+test "k2_apply_expect_updates honors sealed_default_ns and fails closed when missing" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "expect-apply-ns")?
+        defer { std.os.remove_all(dir) ?? () }
+        let (root, rel) = ("$dir/ws", "src/snap_tests.blood")
+        let src = "test \"t\" {\n    r#test.expect(p.expect(\"id\"), \"OLD\")\n    std.test.expect(\"ok\", \"ok\"); r#test.expect(\"new\", \"old\")\n}\n"
+        b2b_put(root, rel, src)
+        let digest = blood.query.as_digest(blood.ingest.source_digest(src))
+        let err_txt = "${blood.runner.EXPECT_LEAD}\n${eu_marker_line("$root/$rel", 2, "ok:id")}\n${blood.runner.EXPECT_LEAD}\n${eu_marker_line("$root/$rel", 3, "new")}\n"
+        let (disk, lib) = (blood.drive_core.system_disk(), QueryStd {})
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 5, b: 6, c: 7, d: 10 }, "")?
+        let inv = CliInvocation { db: "", branch: "main", format: .Compact, cmd: .Test { req: TestRequest { update: true } } }
+        let cases: Vec<(Option<Map<str, str>>, str, str)> = [
+            (.None, src.clone(), "expect update skipped ${rel}: no captured source snapshot available to verify against"),
+            (.Some(Map.new()), src.clone(), "expect update skipped ${rel}: not in the executed workspace snapshot"),
+            (expect_one_ns(rel, "std"), src.replace("OLD", "ok:id"), "expect update skipped: expected 1 `expect(...)` call on ${rel}:3, found 2"),
+        ]
+        for (ns_map, want_text, want_note) in cases {
+            let pinned: Map<str, blood_core.ContentDigest> = Map.new()
+            pinned.insert(rel.clone(), digest)
+            let r = K2Receipt { ok: false, exit_code: 1, sealed_files: .Some(move pinned), sealed_default_ns: ns_map.clone(), choices: [eu_choice("t", .Failed, err_txt, "", .None)] }
+            k2_apply_expect_updates(mut disk, root, inv, mut lib, id, mut r, false)
+            assert std.sys.Fs.read_text("$root/$rel")? == want_text
+            assert r.sealed_files is .None && r.sealed_default_ns is .None
+            assert r.expect_notes.len() >= 1 && r.expect_notes[0] == want_note
+        }
     }
 }
