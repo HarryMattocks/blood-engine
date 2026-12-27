@@ -657,7 +657,8 @@ test "K2 --emit-header does not publish or overwrite -o on header failure or lea
         std.sys.Fs.make_dir_all(hdr_dir)?
         let blocker = "$dir/not_a_dir"
         tgt_write(blocker, "file")?
-        let bad_hdrs: Vec<str> = [hdr_dir.clone(), "$blocker/out.h", "$dir/trail/"]
+        let long_leaf = std.text.repeat("a", 260u64)
+        let bad_hdrs: Vec<str> = [hdr_dir.clone(), "$blocker/out.h", "$dir/trail/", "$dir/dotsub/.", "$dir/$long_leaf.h", "$dir/newsub/$long_leaf.h"]
         if !(std.os.target() is .Windows | .Wasm) {
             let sym = "$dir/sym.h"
             std.sys.Fs.symlink("$dir/missing.h", sym)?
@@ -681,6 +682,20 @@ test "K2 --emit-header does not publish or overwrite -o on header failure or lea
             assert !std.sys.Fs.exists(fresh)?
         }
         assert !std.sys.Fs.exists("$dir/trail")?
+        assert !std.sys.Fs.exists("$dir/dotsub")?
+
+        // Ancestor/descendant overlap with -o (both directions) and managed sidecars fails before make_dir_all.
+        let ov_out = "$dir/ov_out"
+        let ov1 = tgt_run(tgt_inv(db, .Build { entry: "app", out: ov_out.clone(), kind: .CDylib, emit_header: .Some("$ov_out/foo.h") }), root)?
+        assert ov1.code != 0u8 && ov1.text.contains(QV2_HEADER_OUTPUT_COLLISION_MSG) && !std.sys.Fs.exists(ov_out)?
+        let ov_sub = "$dir/ov_sub"
+        let ov2 = tgt_run(tgt_inv(db, .Build { entry: "app", out: "$ov_sub/lib.so", kind: .CDylib, emit_header: .Some(ov_sub.clone()) }), root)?
+        assert ov2.code != 0u8 && ov2.text.contains(QV2_HEADER_OUTPUT_COLLISION_MSG) && !std.sys.Fs.exists(ov_sub)?
+        let ov_lib = "$dir/ov_lib.so"
+        let ov_abi = "$ov_lib.state-abi.json"
+        let ov3 = tgt_run(tgt_inv(db, .Build { entry: "app", out: ov_lib.clone(), kind: .CDylib, emit_header: .Some("$ov_abi/api.h") }), root)?
+        assert ov3.code != 0u8 && ov3.text.contains(QV2_HEADER_OUTPUT_COLLISION_MSG)
+        assert !std.sys.Fs.exists(ov_lib)? && !std.sys.Fs.exists(ov_abi)?
         assert std.sys.Fs.list(hdr_dir)?.len() == 0u64
 
         // Case B: failed v2 header write keeps existing v1 library and v1 header intact.
@@ -694,10 +709,12 @@ test "K2 --emit-header does not publish or overwrite -o on header failure or lea
         assert v1_hdr.contains("int32_t add_one(int32_t x)")
 
         tgt_write("$root/lib.blood", "namespace app\n@export(\"add_one\") pub fn add_one(x: i64) -> i64 { x + 2i64 }\n")?
-        let v2_bad = tgt_run(tgt_inv(db, .Build { entry: "app", out: lib_out.clone(), kind: .CDylib, emit_header: .Some(hdr_dir) }), root)?
-        assert v2_bad.code != 0u8 && v2_bad.text.contains("could not write C header")
-        assert std.sys.Fs.read(lib_out)? == v1_lib
-        assert tgt_read(hdr_out)? == v1_hdr
+        for bad_v2 in [hdr_dir, "$dir/$long_leaf.h", "$dir/newsub2/$long_leaf.h"] {
+            let v2_bad = tgt_run(tgt_inv(db, .Build { entry: "app", out: lib_out.clone(), kind: .CDylib, emit_header: .Some(bad_v2.clone()) }), root)?
+            assert v2_bad.code != 0u8 && v2_bad.text.contains("could not write C header")
+            assert std.sys.Fs.read(lib_out)? == v1_lib
+            assert tgt_read(hdr_out)? == v1_hdr
+        }
 
         // Case C: when -o cannot be published, staged header is aborted with no orphan temp file.
         let out_dir = "$dir/out_dir"
