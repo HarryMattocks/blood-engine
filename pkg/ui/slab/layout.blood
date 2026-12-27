@@ -50,6 +50,17 @@ fn field_flags(decl: ui.engine.Decl, i: u64) -> (bool, bool) {
     (false, any)
 }
 
+/// Whether live node `i` is an empty editable field displaying its hint text (ignoring IME preedit).
+priv fn is_field_placeholder(decl: ui.engine.Decl, i: u64) -> bool {
+    if !decl.has_routes || decl.marks.len() == 0 || decl.msg[i] is .Some { return false }
+    for mk in decl.marks {
+        if mk.node.to_u64() == i && mk.field_label is .Some {
+            return mk.value_len == 0 && (mk.flags & ui.READ_ONLY) == 0
+        }
+    }
+    false
+}
+
 @budget(max_heap_allocs: 0)
 pub fn is_multiline_field(decl: ui.engine.Decl, i: u64) -> bool {
     let (is_ml, _) = field_flags(decl, i)
