@@ -50,7 +50,7 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
     BORROW_SHELL(s, handle);
     if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0;
     WaylandRegistry *reg = wayland_registry(s);
-    return reg && reg->surface;
+    return reg && reg->manager;
 }
 #endif
 
@@ -1012,11 +1012,36 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
                 height ? wayland_points(s, height) : s->h_pt);
 }
 
+static void destroy_layer(WaylandRegistry *reg) {
+    if (!reg || !reg->surface) return;
+    zwlr_layer_surface_v1_destroy(reg->surface);
+    reg->surface = NULL;
+    reg->requested_w = 0;
+    reg->requested_h = 0;
+}
+
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     (void)surface;
     LinuxShell *s = data;
-    wayland_registry(s)->closed = true;
-    if (s->gpu) shell_die(s);
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg) return;
+    reg->closed = true;
+    destroy_layer(reg);
+    s->configured = false;
+    if (!s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire)) return;
+    // Keep the shell alive across output unplug/DPMS so a later show recreates the layer surface.
+    if (s->frame_cb) ui_gpu_retire_swapchain(s->gpu);
+    wayland_drop_frame(s);
+    if (s->ptr_inside) pointer_left(s);
+    if (s->focused) {
+        reset_keyboard_state(s);
+        set_focus(s, false);
+    }
+    if (s->wl_surf) {
+        wl_surface_attach(s->wl_surf, NULL, 0, 0);
+        wl_surface_commit(s->wl_surf);
+    }
+    ui_shell_core_set_visible(&s->core, false);
 }
 static const struct zwlr_layer_surface_v1_listener layer_l = {
     .configure = layer_configure, .closed = layer_closed
@@ -1039,6 +1064,8 @@ static void layer_size(LinuxShell *s, WaylandRegistry *reg, bool initial) {
 static void layer_apply(LinuxShell *s, WaylandRegistry *reg) {
     const LayerRequest *r = &reg->request;
     struct zwlr_layer_surface_v1 *surface = reg->surface;
+    if (zwlr_layer_surface_v1_get_version(surface) >= ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)
+        zwlr_layer_surface_v1_set_layer(surface, r->layer);
     zwlr_layer_surface_v1_set_anchor(surface, r->anchors);
     layer_size(s, reg, true);
     zwlr_layer_surface_v1_set_margin(surface, r->top, r->right, r->bottom, r->left);
@@ -1048,6 +1075,30 @@ static void layer_apply(LinuxShell *s, WaylandRegistry *reg) {
         zwlr_layer_surface_v1_get_version(surface) < ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION))
         keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
     zwlr_layer_surface_v1_set_keyboard_interactivity(surface, keyboard);
+}
+
+// Gives the bufferless surface its layer-shell role object; the caller commits.
+static bool create_layer(LinuxShell *s, WaylandRegistry *reg) {
+    uint32_t index = reg->request.output;
+    struct wl_output *output = index < s->out_n ? s->wl_out[index] : NULL;
+    reg->closed = false;
+    reg->surface = zwlr_layer_shell_v1_get_layer_surface(reg->manager, s->wl_surf,
+        output, reg->request.layer, reg->app_id);
+    if (!reg->surface || zwlr_layer_surface_v1_add_listener(reg->surface, &layer_l, s) < 0) {
+        destroy_layer(reg);
+        return false;
+    }
+    layer_apply(s, reg);
+    return true;
+}
+
+static void apply_empty_input_region(LinuxShell *s) {
+    if (!s->ignores_mouse || !s->wl_comp || !s->wl_surf) return;
+    struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
+    if (empty) {
+        wl_surface_set_input_region(s->wl_surf, empty);
+        wl_region_destroy(empty);
+    }
 }
 
 static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
@@ -1183,7 +1234,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
 #endif
     WaylandRegistry *reg = wayland_registry(s);
-    if (reg && reg->surface) zwlr_layer_surface_v1_destroy(reg->surface);
+    destroy_layer(reg);
     if (reg && reg->manager) {
         if (zwlr_layer_shell_v1_get_version(reg->manager) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
             zwlr_layer_shell_v1_destroy(reg->manager);
@@ -1259,12 +1310,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
             .keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND,
             .output = UINT32_MAX,
         };
-        uint32_t index = reg->request.output;
-        struct wl_output *output = index < s->out_n ? s->wl_out[index] : NULL;
-        reg->surface = zwlr_layer_shell_v1_get_layer_surface(reg->manager, s->wl_surf,
-            output, reg->request.layer, reg->app_id);
-        if (!reg->surface || zwlr_layer_surface_v1_add_listener(reg->surface, &layer_l, s) < 0) goto fail;
-        layer_apply(s, reg);
+        if (!create_layer(s, reg)) goto fail;
     } else if (!create_toplevel(s, reg->app_id)) {
         goto fail;
     }
@@ -1274,13 +1320,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         if (s->ti) zwp_text_input_v3_add_listener(s->ti, &ti_l, s);
     }
 #endif
-    if (s->ignores_mouse) {
-        struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
-        if (empty) {
-            wl_surface_set_input_region(s->wl_surf, empty);
-            wl_region_destroy(empty);
-        }
-    }
+    apply_empty_input_region(s);
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
@@ -1411,28 +1451,41 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         if (s->dead) return 0;
         wayland_drop_frame(s);
         if (s->ptr_inside) pointer_left(s);
-        // Unmapping resets the toplevel and voids any configure still on its way: acking one would
-        // be a fatal error, so drop the object it is addressed to. Showing makes a new one.
+        // Unmapping resets the role object and voids any configure still on its way: acking one
+        // would be a fatal error, so drop the toplevel (and unpinned or pre-v2 layer surfaces,
+        // letting the compositor re-pick the focused output or replay layer on show).
+        if (reg && reg->surface &&
+            (reg->request.output == UINT32_MAX ||
+             zwlr_layer_surface_v1_get_version(reg->surface) < ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)) {
+            destroy_layer(reg);
+        }
         destroy_toplevel(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
         s->configured = false;
     } else if (!s->configured) {
-        // Unmapping resets all layer state and hiding destroyed the toplevel. Replay the one or
-        // recreate the other before the empty remap commit.
+        // Unmapping resets all layer state and hiding destroyed the toplevel (or layer surface).
+        // Replay or recreate the role object and input region before the empty remap commit.
         if (!reg) goto fail;
-        if (reg->surface) layer_apply(s, reg);
-        else if (!create_toplevel(s, reg->app_id)) goto fail;
+        if (reg->manager) {
+            if (reg->surface) layer_apply(s, reg);
+            else if (!create_layer(s, reg)) goto fail;
+        } else if (!create_toplevel(s, reg->app_id)) {
+            goto fail;
+        }
+        apply_empty_input_region(s);
         wl_surface_commit(s->wl_surf);
         for (int i = 0; i < 50 && !s->configured; i++) {
             if (wl_display_roundtrip(s->wl_dpy) < 0 || s->dead) { shell_die(s); goto fail; }
+            if (reg->manager && reg->closed) goto fail;
         }
         if (!s->configured) goto fail;
     }
     return 1;
 fail:
     ui_shell_core_set_visible(&s->core, false);
+    if (reg && reg->manager) destroy_layer(reg);
     destroy_toplevel(s);
     if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     return 0;

@@ -333,6 +333,16 @@ static void signal_wake(LinuxShell *s) {
     }
 }
 
+static bool visit_wake_shell(void *ptr, void *ctx) {
+    (void)ctx;
+    signal_wake((LinuxShell *)ptr);
+    return false;
+}
+
+void blood_linux_wake_ui(void) {
+    (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
+}
+
 static void wake_shell_for_close(void *ptr) {
     LinuxShell *s = (LinuxShell *)ptr;
     if (!s) return;
@@ -1674,7 +1684,7 @@ static uint64_t present_scene(
     if (s->kind == UI_SURFACE_WAYLAND) {
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
-        if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -2300,8 +2310,8 @@ uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (vo
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
-    return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
-        && ui_shell_core_is_visible(&s->core) && s->focused;
+    return s && !s->dead && (s->kind == UI_SURFACE_XCB || s->kind == UI_SURFACE_WAYLAND)
+        && s->is_panel && ui_shell_core_is_visible(&s->core) && s->focused;
 }
 
 uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
@@ -2561,6 +2571,8 @@ uint64_t blood_linux_close(uint64_t host) {
     if (host != 0) errno = ENOSYS;
     return 0;
 }
+
+void blood_linux_wake_ui(void) {}
 
 // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
