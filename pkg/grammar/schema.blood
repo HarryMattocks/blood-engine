@@ -896,7 +896,7 @@ priv fn compile_schema_node_inner(
                         .Some(p) => obj_pcs.push(p),
                         .None => {
                             if b.err_code != 0i32 { return .None };
-                            break false
+                            continue
                         }
                     };
                 } else { true };
@@ -910,9 +910,7 @@ priv fn compile_schema_node_inner(
                             return .None
                         };
                     };
-                    if pcs.len() > 0u64 {
-                        return emit_fork_chain(mut b, pcs.view_of())
-                    };
+                    return emit_fork_chain(mut b, pcs.view_of())
                 };
             };
             let str_pcs: Vec<u32> = [];
@@ -926,8 +924,7 @@ priv fn compile_schema_node_inner(
                     };
                     let .Some(bpc) = compile_typed_schema_body(v, mut b, root_cur, ye, "string", next_pc) else {
                         if b.err_code != 0i32 { return .None };
-                        all_str_branches = false;
-                        break
+                        continue
                     };
                     str_pcs.push(bpc);
                 };
@@ -935,14 +932,29 @@ priv fn compile_schema_node_inner(
                     return emit_fork_chain(mut b, str_pcs.view_of())
                 };
             };
-            // Neither exact merge applies. A sibling applicator ("allOf"/"oneOf"/"not"/"$$ref"/
-            // "const"/"enum") can never be dropped, so those fail closed; for a bare type family
-            // (type / object / array / string / number keywords) the branches are compiled as-is,
-            // which is the historical behaviour.
-            if has_all_of || has_one_of || has_not || has_ref || has_const || has_enum {
-                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            // Neither exact merge applies. Sibling constraints cannot be dropped, so fail closed
+            // (matching oneOf). In DIALECT_XGRAMMAR, bare numeric keywords remain allowed only
+            // when every branch is provably non-numeric (so the numeric keywords are vacuous).
+            let xgr_vacuous_num = b.dialect == DIALECT_XGRAMMAR && has_num_kw
+                && !has_obj_kw && !has_arr_kw && !has_str_kw
+                && ty_str == "" && ty_list.len() == 0
+                && !has_all_of && !has_one_of && !has_not && !has_ref && !has_const && !has_enum
+            if !xgr_vacuous_num {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED)
                 return .None
-            };
+            }
+            for bi in 0..n_any {
+                let .Some(ye) = span_cursor(any_raw, any_s[bi], any_e[bi]) else {
+                    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED)
+                    return .None
+                }
+                let tbudget = MAX_SCHEMA_TYPE_BUDGET
+                let pt = schema_possible_types_inner(root_cur, ye, 0, mut tbudget, true)
+                if (pt & (TY_BIT_NUM | TY_BIT_INT)) != 0 {
+                    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED)
+                    return .None
+                }
+            }
         };
 
         let branch_pcs: Vec<u32> = [];

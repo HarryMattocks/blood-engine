@@ -419,8 +419,11 @@ priv fn compile_typed_schema_body(
             if has_format {
                 match compile_format_dfa(format_str, b.dialect, false, 0u32, NO_BOUND) {
                     .Ok(fdfa) => {
-                        let .Some(inter0) = intersect_byte_dfas(pdfa, fdfa) else { return .None };
-                        let inter: ByteDfa = inter0;
+                        let inter: ByteDfa = match intersect_byte_dfas_checked(pdfa, fdfa) {
+                            .Ok(inter0) => inter0,
+                            .Empty => return .None,
+                            .Limit => { mark_err(mut b, ERR_LIMIT); return .None },
+                        }
                         inter.has_char_bounds = has_len_bound;
                         inter.min_chars = min_len;
                         inter.max_chars = max_len;
