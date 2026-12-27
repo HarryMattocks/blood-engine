@@ -615,24 +615,15 @@ priv fn ddl_is_optional(sql: str) -> bool {
 priv fn plan_schema_edit(
     mut s: Session, sql: str,
 ) -> SchemaEdit needs { std.sys.Fs } fails { Error } {
-    let need_objects = match s.catalog {
-        .Some(cat) => cat.objects is .None,
-        .None => fail Error.Corrupt,
-    }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
     let trust = schema_trust(s.pager)
-    let res = if need_objects {
+    let res = if cat.objects is .None {
         let full = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
         try schema_edit(full, s.layout, sql, trust)
-    } else {
-        let .Some(cat) = s.catalog else { fail Error.Corrupt }
-        try schema_edit(cat, s.layout, sql, trust)
-    }
+    } else { try schema_edit(cat, s.layout, sql, trust) }
     match move res {
         .Ok(edit) => move edit,
-        .Err(e) => {
-            if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }
-            fail e
-        }
+        .Err(e) => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
     }
 }
 
