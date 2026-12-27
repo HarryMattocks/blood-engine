@@ -64,7 +64,7 @@ test "pkg_external_dir does not allocate on ordinary local paths" {
 }
 
 test "depended-on member declaring entry is not a program root and cannot bypass allow_ffi" {
-    assert PROBE_VERSION >= 29
+    assert PROBE_VERSION >= 30
     let ffi = blood.Cap.Ffi.bit()
     let found: Vec<PkgFound> = [
         PkgFound { dir: "app", manifest: pkg_decode("Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"lib\" }] }\n")? },
