@@ -345,49 +345,6 @@ priv fn apply_perm_u32_range<T>(mut xs: [T], mut perm: [u32], lo: u64, hi: u64) 
     }
 }
 
-/// Bidirectional branchless index merge of `w[src_at + lo..src_at + mid]` and
-/// `w[src_at + mid..src_at + hi]` into `w[dst_at + lo..dst_at + hi]` using direct `std.Ord.cmp`.
-@inline(always)
-@overflow(wrap)
-priv fn merge_idx_ord_bidir<T: std.Ord>(mut w: [u32], src_at: u64, dst_at: u64, lo: u64, mid: u64, hi: u64, xs: [T]) {
-    if lo >= hi || hi > w.len || src_at > w.len - hi || dst_at > w.len - hi { return };
-    let sb: u64 = src_at + lo;
-    let se: u64 = src_at + hi;
-    let db: u64 = dst_at + lo;
-    let de: u64 = dst_at + hi;
-    if mid <= lo || mid >= hi {
-        let p: u64 = sb;
-        let q: u64 = db;
-        while p < se { w[q] = w[p]; p = p + 1; q = q + 1 };
-        return
-    };
-    let sm: u64 = src_at + mid;
-    let i: u64 = sb;
-    let j: u64 = sm;
-    let k: u64 = db;
-    let il: u64 = sm - 1;
-    let jr: u64 = se - 1;
-    let kr: u64 = de - 1;
-    while i < il && j < jr {
-        let ai: u64 = w[i].to_u64(); let bj: u64 = w[j].to_u64();
-        let sr: u64 = if std.Ord.cmp(xs[ai], xs[bj]) is Ordering.Greater { 1u64 } else { 0u64 };
-        w[k] = (if sr != 0 { bj } else { ai }).to_u32();
-        j += sr; i += sr ^ 1u64; k += 1;
-        let ail: u64 = w[il].to_u64(); let bjr: u64 = w[jr].to_u64();
-        let sl: u64 = if std.Ord.cmp(xs[ail], xs[bjr]) is Ordering.Greater { 1u64 } else { 0u64 };
-        w[kr] = (if sl != 0 { ail } else { bjr }).to_u32();
-        il -= sl; jr -= sl ^ 1u64; kr -= 1;
-    };
-    while i <= il && j <= jr {
-        let ai: u64 = w[i].to_u64(); let bj: u64 = w[j].to_u64();
-        let sr: u64 = if std.Ord.cmp(xs[ai], xs[bj]) is Ordering.Greater { 1u64 } else { 0u64 };
-        w[k] = (if sr != 0 { bj } else { ai }).to_u32();
-        j += sr; i += sr ^ 1u64; k += 1;
-    };
-    while i <= il && k <= kr { w[k] = w[i]; i = i + 1; k = k + 1 };
-    while j <= jr && k <= kr { w[k] = w[j]; j = j + 1; k = k + 1 }
-}
-
 /// Merges contiguous sorted runs of width `init_size` within `t0..t1` inside two-plane `w`
 /// (identity-initialized on `t0..t1`) and returns whether the finished indices sit in plane A.
 @overflow(wrap)
@@ -403,7 +360,7 @@ priv fn merge_tile_ord<T: std.Ord>(mut w: [u32], n: u64, t0: u64, t1: u64, init_
         while lo < t1 {
             let mid: u64 = if lo + size < t1 { lo + size } else { t1 };
             let hi: u64 = if lo + step < t1 { lo + step } else { t1 };
-            if mid < hi && src_at + mid < w.len && !(std.Ord.cmp(xs[w[src_at + mid - 1].to_u64()], xs[w[src_at + mid].to_u64()]) is Ordering.Greater) {
+            if mid >= hi || (src_at + mid < w.len && !(std.Ord.cmp(xs[w[src_at + mid - 1].to_u64()], xs[w[src_at + mid].to_u64()]) is Ordering.Greater)) {
                 let p: u64 = src_at + lo;
                 let q: u64 = dst_at + lo;
                 let end_p: u64 = src_at + hi;
@@ -411,7 +368,7 @@ priv fn merge_tile_ord<T: std.Ord>(mut w: [u32], n: u64, t0: u64, t1: u64, init_
                     while p < end_p { w[q] = w[p]; p = p + 1; q = q + 1 }
                 }
             } else {
-                merge_idx_ord_bidir<T>(mut w, src_at, dst_at, lo, mid, hi, xs);
+                merge_idx_bidir<T, UseOrd<T>>(mut w, src_at + lo, src_at + mid, src_at + hi, dst_at + lo, dst_at + hi, xs, UseOrd<T> {}, |_a: T, _b: T| -> Ordering { Ordering.Equal });
             };
             lo = lo + step;
         };
@@ -952,10 +909,10 @@ priv fn merge_idx<T, O: SortOrder<T>>(mut w: [u32], src_at: u64, dst_at: u64, lo
         return
     };
     let sm: u64 = src_at + mid;
-    let i: u64 = sb;
-    let j: u64 = sm;
-    let k: u64 = db;
     if predictable {
+        let i: u64 = sb;
+        let j: u64 = sm;
+        let k: u64 = db;
         let ai: u32 = w[i];
         let bj: u32 = w[j];
         let au: u64 = ai.to_u64();
@@ -981,6 +938,16 @@ priv fn merge_idx<T, O: SortOrder<T>>(mut w: [u32], src_at: u64, dst_at: u64, lo
         while j < se { w[k] = w[j]; j = j + 1; k = k + 1 };
         return
     };
+    merge_idx_bidir<T, O>(mut w, sb, sm, se, db, de, xs, ord, cmp)?
+}
+
+/// Bidirectional branchless index merge of non-empty runs `w[sb..sm]` and `w[sm..se]` into
+/// `w[db..de]`, taking the left run on ties. Shared by [[merge_idx]] and [[merge_tile_ord]].
+@overflow(wrap)
+priv fn merge_idx_bidir<T, O: SortOrder<T>>(mut w: [u32], sb: u64, sm: u64, se: u64, db: u64, de: u64, xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let i: u64 = sb;
+    let j: u64 = sm;
+    let k: u64 = db;
     let il: u64 = sm - 1;
     let jr: u64 = se - 1;
     let kr: u64 = de - 1;
