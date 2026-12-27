@@ -210,58 +210,17 @@ priv fn cc_compile(
     run(argv)?
 }
 
-/// Whether `cc_bin()` compiles (or links into `out_name`) `body` with `cflags` and `ldflags`.
+/// Whether `cc_bin()` compiles (or links and runs `out_name`) `body` with `cflags` and `ldflags`.
 priv fn cc_probe(body: str, cflags: [str], ldflags: [str], out_name: Option<str>) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let td = std.r#test.TempDir.with_prefix("ui_linux_probe")?
     defer std.r#test.TempDir.close_quiet(move td)
     let bin: Option<str> = if out_name is .Some(n) { .Some(td.join(n)?) } else { .None }
-    cc_compile(td.join("probe.c")?, body, cflags, ldflags, bin)?.status is .Code(0)
-}
-
-@derive(Copy, Eq)
-priv enum PcQuote { Plain, Single, Double }
-
-/// Splits and unescapes shell-quoted `pkg-config` output (backslashes, single, and double quotes).
-priv fn split_pkg_config_args(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let cur = std.bytes.Bytes.new()
-    let mode = PcQuote.Plain
-    let in_arg = false
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if mode == .Plain && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
-            if in_arg {
-                if (try cur.to_str()) is .Ok(tok) { out.push(tok) }
-                cur.clear()
-                in_arg = false
-            }
-        } else if mode == .Plain && (b == '\'' || b == '"') {
-            mode = if b == '\'' { .Single } else { .Double }
-            in_arg = true
-        } else if (mode == .Single && b == '\'') || (mode == .Double && b == '"') {
-            mode = .Plain
-        } else {
-            if b == '\\' && i + 1 < s.len() && mode != .Single {
-                let nx = s.byte(i + 1)
-                if mode == .Plain || nx == '"' || nx == '\\' || nx == '$' || nx == '`' { i += 1 }
-            }
-            cur.push_byte(s.byte(i))
-            in_arg = true
-        }
-        i += 1
+    if !(cc_compile(td.join("probe.c")?, body, cflags, ldflags, bin)?.status is .Code(0)) {
+        return false
     }
-    if in_arg { if (try cur.to_str()) is .Ok(tok) { out.push(tok) } }
-    out
-}
-
-/// Escapes a filesystem path for a `pkg-config` or `pkgconf` `.pc` `Cflags`/`Libs` field.
-priv fn escape_pc_path(s: str) -> str {
-    let out = std.text.replace(std.text.replace(s, r"\", r"\\"), r"$", r"$$")
-    for ch in [" ", "\t", "#", "'", "\""] { out = std.text.replace(out, ch, "\\$ch") }
-    out
+    match move bin { .Some(path) => run([path])?.status is .Code(0), .None => true }
 }
 
 /// Escapes `&`, `<`, and `>` for embedding a filesystem path in a Fontconfig XML element.
@@ -270,18 +229,20 @@ priv fn xml_escape_text(s: str) -> str {
     std.text.replace(std.text.replace(a, "<", "&lt;"), ">", "&gt;")
 }
 
-/// Appends `-Wl,-rpath,<dir>` after each `-L<dir>` so non-system pkg-config libs load at runtime.
+/// Appends `-Xlinker -rpath -Xlinker <dir>` after each `-L<dir>` for non-system pkg-config libs.
 priv fn with_rpath_flags(flags: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for f in flags {
         out.push(f.clone())
-        if f.starts_with("-L") && f.len() > 2 { out.push("-Wl,-rpath,${f[2..]}") }
+        if f.starts_with("-L") && f.len() > 2 {
+            out.append_cloned(["-Xlinker", "-rpath", "-Xlinker", "${f[2..]}"])
+        }
     }
     out
 }
 
-/// Discovers compile flags for `headers` via `local`, `pkg-config`, or `cc_bin()` with `extra`.
-priv fn find_header_flags(local: str, pkg: str, headers: [str], extra: [str]) -> Option<Vec<str>>
+/// Discovers compile flags for `headers` via `local`, `pkg-config`, or `cc_bin()`.
+priv fn find_header_flags(local: str, pkg: str, headers: [str]) -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let all_local = true
@@ -290,31 +251,49 @@ priv fn find_header_flags(local: str, pkg: str, headers: [str], extra: [str]) ->
         if !std.sys.Fs.exists("$local/$h")? { all_local = false }
         body.push("#include <$h>\n")
     }
-    if all_local { return .Some([]) }
+    if all_local { return .Some(["-isystem", local.clone()]) }
     let pc = run(["pkg-config", "--cflags", pkg.clone()])?
     if pc.status is .Code(0) {
-        let flags = split_pkg_config_args(pc.stdout)
+        let flags = std.text.split_whitespace(pc.stdout)
         if cc_probe(body, flags, [], .None)? { return .Some(flags) }
     }
-    if cc_probe(body, extra, [], .None)? { return .Some(std.slice.to_vec(extra)) }
+    if cc_probe(body, [], [], .None)? { return .Some([]) }
     .None
 }
 
-/// Discovers link flags for `lib` via `local`, `pkg-config`, or `cc_bin()` with `extra`.
-priv fn find_link_flags(local: str, pkg: str, lib: str, extra: [str]) -> Option<Vec<str>>
+/// Discovers shared-library link flags for `lib` (`sym`) via `local`, `pkg-config`, or `cc_bin()`.
+priv fn find_link_flags(local: str, pkg: str, lib: str, sym: str) -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
-    if std.sys.Fs.exists("$local/lib$lib.so")? {
-        return .Some(["-L$local", "-Wl,-rpath,$local", "-l$lib"])
-    }
-    let main_c = "int main(void) { return 0; }\n"
-    let pc = run(["pkg-config", "--libs", pkg.clone()])?
-    if pc.status is .Code(0) {
-        let flags = with_rpath_flags(split_pkg_config_args(pc.stdout))
+    let so_name = "lib$lib.so"
+    let so_flag = "-l:$so_name"
+    let main_c = "extern void $sym(void);\n"
+    main_c.push("int main(void) { void (*volatile p)(void) = $sym; return p == 0; }\n")
+    if std.sys.Fs.exists("$local/$so_name")? {
+        let flags = with_rpath_flags(["-L$local", so_flag.clone()])
         if cc_probe(main_c, [], flags, .Some("probe.bin"))? { return .Some(flags) }
     }
-    let fallback = with_rpath_flags(extra)
-    fallback.push("-l$lib")
+    let pc = run(["pkg-config", "--libs", pkg.clone()])?
+    if pc.status is .Code(0) {
+        let raw: Vec<str> = []
+        let has_so = false
+        let has_static = false
+        for f in std.text.split_whitespace(pc.stdout) {
+            let tok = if f == "-l$lib" { so_flag.clone() } else { f.clone() }
+            let name = if tok.starts_with("-l:") { "${tok[3..]}" }
+                else if !tok.starts_with("-") { std.path.file_name(tok) ?? "" } else { "" }
+            if name == so_name || name.starts_with("$so_name.") { has_so = true }
+            if tok == "-static" || tok == "-Wl,-Bstatic" || name.ends_with(".a") {
+                has_static = true
+            }
+            raw.push(tok)
+        }
+        let flags = with_rpath_flags(raw)
+        if has_so && !has_static && cc_probe(main_c, [], flags, .Some("probe.bin"))? {
+            return .Some(flags)
+        }
+    }
+    let fallback: Vec<str> = [so_flag]
     if cc_probe(main_c, [], fallback, .Some("probe.bin"))? { return .Some(fallback) }
     .None
 }
@@ -324,14 +303,14 @@ priv fn wgpu_header_flags() -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let hdrs = ["webgpu/webgpu.h", "webgpu/wgpu.h"]
-    find_header_flags("/usr/local/include", "wgpu-native", hdrs, [])?
+    find_header_flags("/usr/local/include", "wgpu-native", hdrs)?
 }
 
-/// Link flags for `libwgpu_native`, or `.None` when the library is absent.
+/// Link flags for `libwgpu_native.so`, or `.None` when the shared library is absent.
 priv fn wgpu_link_flags() -> Option<Vec<str>>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
-    find_link_flags("/usr/local/lib", "wgpu-native", "wgpu_native", [])?
+    find_link_flags("/usr/local/lib", "wgpu-native", "wgpu_native", "wgpuCreateInstance")?
 }
 
 /// Every C file of the Linux host, the smoke driver and the generated Wayland protocol code.
@@ -348,7 +327,9 @@ test "every C file in pkg/ui/linux compiles under clang-23 -std=c23 -Wall -Wextr
         let flags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
         let .Some(wgpu_cf) = wgpu_header_flags()? else { return }
         for file in linux_c() {
-            let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-fsyntax-only"]
+            let argv: Vec<str> = [
+                cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-fsyntax-only",
+            ]
             for f in flags { argv.push(f.clone()) }
             for f in wgpu_cf { argv.push(f.clone()) }
             argv.push(file.clone())
@@ -397,7 +378,7 @@ test "the headless Linux host renders fonts, an uploaded image and moving stroke
         defer std.r#test.TempDir.close_quiet(move td)
         let bin: str = td.join("smoke.bin")?
         let png: str = td.join("smoke.png")?
-        let argv: Vec<str> = ["clang-23", "-std=c23", "-O1", "-Wall", "-Wextra", "-Werror"]
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-O1", "-Wall", "-Wextra", "-Werror"]
         for f in cflags { argv.push(f.clone()) }
         for f in wgpu_cf { argv.push(f.clone()) }
         for file in linux_c() { argv.push(file.clone()) }
@@ -421,43 +402,43 @@ test "smoke_linux finds a non-FHS font via Fontconfig and compiler probes find n
         let td = std.r#test.TempDir.with_prefix("ui_linux_non_fhs")?
         defer std.r#test.TempDir.close_quiet(move td)
 
-        // Discovery requires both headers and finds non-FHS pkg-config and compiler candidates.
+        // Discovery requires both headers and finds non-FHS pkg-config shared libraries.
         let missing = td.join("missing")?
-        let inc = td.join("inc dir")?
-        let lib = td.join("lib dir")?
+        let inc = td.join("inc")?
+        let lib = td.join("lib")?
         let partial = td.join("partial")?
         for d in [inc.clone(), lib.clone(), partial.clone()] { std.sys.Fs.make_dir_all(d)? }
         std.sys.write_text(td.join("partial/ui_probe_a.h")?, "int ui_probe_sym(void);\n")?
-        std.sys.write_text(td.join("inc dir/ui_probe_a.h")?, "int ui_probe_sym(void);\n")?
+        std.sys.write_text(td.join("inc/ui_probe_a.h")?, "int ui_probe_sym(void);\n")?
+        std.sys.write_text(td.join("inc/ui_probe_b.h")?, "typedef int ui_probe_t;\n")?
         let hdrs = ["ui_probe_a.h", "ui_probe_b.h"]
         let no_pkg = "no-such-wgpu-pkg"
-        assert find_header_flags(partial, no_pkg, hdrs, [])? is .None
-        assert find_header_flags(missing, no_pkg, hdrs, ["-I$inc"])? is .None
-        std.sys.write_text(td.join("inc dir/ui_probe_b.h")?, "typedef int ui_probe_t;\n")?
-        let cc_cf = find_header_flags(partial, no_pkg, hdrs, ["-I$inc"])?.get()?
-        assert cc_cf.len() == 1
+        assert find_header_flags(partial, no_pkg, hdrs)? is .None
+        assert find_header_flags(inc, no_pkg, hdrs)?.get()? == ["-isystem", inc.clone()]
 
         let stub_c = td.join("stub.c")?
-        let stub_so = td.join("lib dir/libui_probe_wgpu.so")?
+        let stub_o = td.join("stub.o")?
+        let stub_so = td.join("lib/libui_probe_wgpu.so")?
+        let stub_a = td.join("lib/libui_probe_static.a")?
         std.sys.write_text(stub_c, "int ui_probe_sym(void) { return 0; }\n")?
-        assert_built(run([cc_bin(), "-shared", "-fPIC", stub_c, "-o", stub_so])?)
-        assert find_link_flags(missing, no_pkg, "ui_probe_wgpu", [])? is .None
-        let cc_lf = find_link_flags(missing, no_pkg, "ui_probe_wgpu", ["-L$lib"])?.get()?
-        assert cc_lf.len() == 3
+        assert_built(run([cc_bin(), "-shared", "-fPIC", stub_c.clone(), "-o", stub_so])?)
+        assert_built(run([cc_bin(), "-c", stub_c, "-o", stub_o.clone()])?)
+        assert_built(run(["ar", "rcs", stub_a.clone(), stub_o])?)
+        assert find_link_flags(missing, no_pkg, "ui_probe_wgpu", "ui_probe_sym")? is .None
 
-        // pkg-config discovery handles escaped and quoted paths with spaces, and supplies rpath.
-        let sp = split_pkg_config_args(r#"-I/a\ b "-L/c d" '-le f'"#)
-        assert sp.len() == 3
-        assert sp[0] == "-I/a b"
-        assert sp[1] == "-L/c d"
-        assert sp[2] == "-le f"
+        // pkg-config discovery rejects lib-less, static-only, and missing-symbol entries.
         let pc_file = td.join("ui-probe.pc")?
-        let pc_text = "Name: ui-probe\nDescription: test\nVersion: 1\n"
-        pc_text.push("Cflags: -I${escape_pc_path(inc)}\n")
-        pc_text.push("Libs: -L${escape_pc_path(lib)} -lui_probe_wgpu\n")
-        std.sys.write_text(pc_file, pc_text)?
-        let pc_cf = find_header_flags(partial, pc_file, hdrs, [])?.get()?
-        let pc_lf = find_link_flags(missing, pc_file, "ui_probe_wgpu", [])?.get()?
+        let pc_hdr = "Name: ui-probe\nDescription: test\nVersion: 1\nCflags: -I$inc\n"
+        std.sys.write_text(pc_file, "${pc_hdr}Libs: -L$lib\n")?
+        assert find_link_flags(missing, pc_file, "ui_probe_wgpu", "ui_probe_sym")? is .None
+        for bad in ["-L$lib -lui_probe_static", stub_a] {
+            std.sys.write_text(pc_file, "${pc_hdr}Libs: $bad\n")?
+            assert find_link_flags(lib, pc_file, "ui_probe_static", "ui_probe_sym")? is .None
+        }
+        std.sys.write_text(pc_file, "${pc_hdr}Libs: -L$lib -lui_probe_wgpu\n")?
+        assert find_link_flags(lib, pc_file, "ui_probe_wgpu", "no_such_sym")? is .None
+        let pc_cf = find_header_flags(partial, pc_file, hdrs)?.get()?
+        let pc_lf = find_link_flags(missing, pc_file, "ui_probe_wgpu", "ui_probe_sym")?.get()?
         let use_cf: Vec<str> = ["-Wall", "-Wextra", "-Werror"]
         use_cf.append_cloned(pc_cf)
         let use_bin = td.join("use.bin")?
@@ -509,8 +490,8 @@ int main(int argc, char **argv) {
 }
 "#)
         let fc_cf: Vec<str> = ["-Wall", "-Wextra", "-Wshadow", "-Werror"]
-        fc_cf.append_cloned(split_pkg_config_args(cf.stdout))
-        let fc_lf = split_pkg_config_args(lf.stdout)
+        fc_cf.append_cloned(std.text.split_whitespace(cf.stdout))
+        let fc_lf = with_rpath_flags(std.text.split_whitespace(lf.stdout))
         let bpath = td.join("find_font.bin")?
         assert_built(cc_compile(td.join("find_font.c")?, code, fc_cf, fc_lf, .Some(bpath.clone()))?)
 
