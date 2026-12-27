@@ -1599,8 +1599,17 @@ test "completions include owned explicit negate spellings for flags and options"
     assert !b.contains("'+plus'")
     assert !b.contains("'--no-eq=1'")
     assert !b.contains("'-x=1'")
-    assert b.split("'-N'").len() == 2
-    assert b.split("'--no-line-number'").len() == 2
+    let b_root = b.find("    case \"$$path\" in\n        \"\")\n") ?? 0
+    assert b_root > 0
+    let b_run_rel = b[b_root..].find("        'run')\n") ?? 0
+    assert b_run_rel > 0
+    let b_run = b_root + b_run_rel
+    let b_head = b[..b_run].clone()
+    let b_tail = b[b_run..].clone()
+    assert b_head.split("'-N'").len() == 2
+    assert b_head.split("'--no-line-number'").len() == 2
+    assert b_tail.split("'-N'").len() == 2
+    assert b_tail.split("'--no-line-number'").len() == 2
 
     let z = cli.complete(s, .Zsh)
     assert z.contains("'(-n --line-number)-n[Show lines.]'")
@@ -1616,8 +1625,14 @@ test "completions include owned explicit negate spellings for flags and options"
     assert z.contains("'*--no-a'\\''b\\:c\\[d\\]$$(id)[Weird.]'")
     assert !z.contains("--taken[Other.]")
     assert z.contains("'--taken=[Taken.]:taken:(one)'")
-    assert z.split("-N[Show lines.]").len() == 2
-    assert z.split("--no-line-number[Show lines.]").len() == 2
+    let z_run = z.find("_app_complete_1() {") ?? 0
+    assert z_run > 0
+    let z_head = z[..z_run].clone()
+    let z_tail = z[z_run..].clone()
+    assert z_head.split("-N[Show lines.]").len() == 2
+    assert z_head.split("--no-line-number[Show lines.]").len() == 2
+    assert z_tail.split("-N[Show lines.]").len() == 2
+    assert z_tail.split("--no-line-number[Show lines.]").len() == 2
 
     let f = cli.complete(s, .Fish)
     assert f.contains("-o 'off' -f -d 'Show lines.'\n")
@@ -1628,8 +1643,12 @@ test "completions include owned explicit negate spellings for flags and options"
     assert !f.contains("-l 'no-config' -f -d 'Shadowed opt.'")
     assert f.contains("-l 'no-a\\'b:c[d]$$(id)' -f -d 'Weird.'\n")
     assert !f.contains("-l 'taken' -f -d 'Other.'")
-    assert f.split("-s 'N' -f -d 'Show lines.'\n").len() == 2
-    assert f.split("-l 'no-line-number' -f -d 'Show lines.'\n").len() == 2
+    for cond in ["__fish_use_subcommand", "__fish_seen_subcommand_from run"] {
+        assert f.split("-n '$cond' -s 'N' -f -d 'Show lines.'\n").len() == 2
+        assert f.split("-n '$cond' -l 'no-line-number' -f -d 'Show lines.'\n").len() == 2
+    }
+    assert f.split("-s 'N' -f -d 'Show lines.'\n").len() == 3
+    assert f.split("-l 'no-line-number' -f -d 'Show lines.'\n").len() == 3
 
     if std.os.target_os() != 2 {
         assert have("bash")
