@@ -199,19 +199,14 @@ priv fn tokens_to_rat_checked(
     if rem == 0 {
         return (base, false)
     }
-    let f_w = rem.mul_wide(new_den)
-    let f_qhi = f_w.hi / den
-    let f_rhi = f_w.hi - f_qhi * den
-    let (f_qlo, f_rem) = div_wide_u64(f_rhi, f_w.lo, den)
-    let fq2_hi = f_qhi / new_num
-    let fr2_hi = f_qhi - fq2_hi * new_num
-    let (fq2_lo, f_rem2) = div_wide_u64(fr2_hi, f_qlo, new_num)
-    let frac = RatTime { hi: fq2_hi, lo: fq2_lo, rem: f_rem2 }
+    // rem < den implies floor(rem * new_den / den) < new_den <= u64.MAX, so f.hi == 0.
+    let f = mul_div_rat(rem, new_den, den)
+    let frac = RatTime { hi: 0, lo: f.lo / new_num, rem: f.lo % new_num }
     let (sum, ovf) = rat_add(base, frac, new_num)
     if ovf {
         (RatTime { hi: std.u64.MAX, lo: std.u64.MAX, rem: new_num - 1 }, true)
     } else {
-        (sum, f_rem != 0)
+        (sum, f.rem != 0)
     }
 }
 
