@@ -88,6 +88,8 @@ pub enum StreamAction {
     /// Requires an HTTP/1.1 upgrade request (without `Connection: close`) and a complete HTTP/1.1
     /// `101` response head selecting offered `Upgrade` protocol(s); otherwise drops any non-final
     /// or malformed reply for this request and closes (preserving valid `2xx`–`5xx` rejections).
+    /// When the handler wrote nothing, the connection detaches with no response sent and
+    /// the request still at the front of the buffered bytes.
     UpgradeDetach,
 }
 

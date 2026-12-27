@@ -209,6 +209,7 @@ priv fn worker_zeroize_outcome(move out: Outcome) {
         Outcome.Sse { head, config: _, flight: _ } => client_headers_zeroize(mut head.headers),
         Outcome.Pipe { upstream, flight: _ } => client_request_zeroize(mut upstream),
         Outcome.Upgrade { head, flight: _ } => client_headers_zeroize(mut head.headers),
+        Outcome.Detach { flight: _ } => (),
         Outcome.Abort => (),
     }
 }

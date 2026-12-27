@@ -582,8 +582,9 @@ priv fn drive_with_action(mut c: Conn, trust: AnswerTrust,
                     break false
                 }
                 if reply is DriveReply.UpgradeDetach {
-                    if head.is_upgrade() && answer_upgrades(c.rx.view_range(c.at, c.rx.len()), head.headers, c.tx, start) {
-                        c.at += req.wire_len()
+                    // Nothing written: the new owner gets the request bytes too and answers them itself.
+                    if head.is_upgrade() && !close_now && (c.tx.len() == start || answer_upgrades(c.rx.view_range(c.at, c.rx.len()), head.headers, c.tx, start)) {
+                        if c.tx.len() > start { c.at += req.wire_len() }
                         if c.at > c.rx.len() { c.at = c.rx.len() }
                         c.enter_upgraded()
                         outcome = DriveResult.UpgradeDetach

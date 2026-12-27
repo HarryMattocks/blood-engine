@@ -177,6 +177,11 @@ pub enum Outcome {
     /// `101 Switching Protocols` upgrade hand-off delivering the detached connection to
     /// [[Exchange.on_upgrade]]. Rejected with `501` when returned by a [[WorkerHandler]].
     Upgrade { head: ResponseHead, flight: FlightId = FlightId {} },
+    /// Hands an HTTP/1.1 upgrade request's connection to [[Exchange.on_upgrade]] with no response
+    /// written. The request itself is still at the front of [[DetachedConn.buffered_view]], so the new
+    /// owner reads and answers it (a reverse proxy passes on the upstream's own `101` or refusal). Any other request, and any TLS connection, is closed without an answer.
+    /// Rejected with `501` when returned by a [[WorkerHandler]].
+    Detach { flight: FlightId = FlightId {} },
     /// Abort the connection without writing a response body.
     Abort,
 }
@@ -788,6 +793,16 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                 let _ = exchange_push_head_bytes(mut tx, head.headers, true, head.status == 304u16)
                 client_headers_zeroize(mut head.headers)
                 http.finish_headers(mut tx, move rw)
+                std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+                    let _ = st.upgrades.put(id.slot, ActiveExchange { meta, flight })
+                })
+                StreamAction.UpgradeDetach
+            },
+            Outcome.Detach { flight } => {
+                if session.is_tls || !req.head.is_upgrade() {
+                    Exchange.on_close(meta, StreamCloseReason.Closed)
+                    return StreamAction.Respond
+                }
                 std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                     let _ = st.upgrades.put(id.slot, ActiveExchange { meta, flight })
                 })
@@ -1410,6 +1425,10 @@ priv fn exchange_apply_worker_outcome(
         }
         .Upgrade { head, flight: _ } => {
             client_headers_zeroize(mut head.headers)
+            exchange_push_worker_rejection(drain_state, session, act, 501u16, now, mut buf, host)
+            false
+        }
+        .Detach { flight: _ } => {
             exchange_push_worker_rejection(drain_state, session, act, 501u16, now, mut buf, host)
             false
         }
