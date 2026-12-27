@@ -578,6 +578,7 @@ priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], sc
             }
             let .Some((ix, strip)) = plan_param_index(schema, q, t, nf) else { return .None }
             if !t.without_rowid && has_rowid_disjunction(q, t, nf, RowRange {}, ix) { return .None }
+            if param_index_has_disjunction(schema, q, t, ix, nf) { return .None }
             let rem = strip_expr_set(mut q, strip, nf)
             if rem is .Some(r) {
                 if mentions_operand(q, r) { return .None }
