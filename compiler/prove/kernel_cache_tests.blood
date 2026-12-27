@@ -2139,13 +2139,26 @@ test "sssp reuses dense SPFA adjacency per (ver, n) and invalidates cleanly" {
     assert diff_bound_with(30u64, edges, 0u32, 28u32, mut sc) is .None
     assert sc.sssp_adj_ver == v0 && sc.sssp_adj_n == 30u64
 
-    // Shrinking and growing n rebuilds adjacency and respects the vertex cutoff.
+    // Shrinking n reuses a larger cached adjacency while still respecting the vertex cutoff.
+    let ep1 = sc.adj_stamp.epoch()
     assert diff_bound_with(20u64, edges, 0u32, 2u32, mut sc) is .Some(20)
-    assert sc.sssp_adj_n == 20u64
+    assert sc.sssp_adj_n == 30u64 && sc.adj_stamp.epoch() == ep1
+
+    // Growing past an unbounded adj_n (< sssp_min_n == 28) rebuilds; growing past a bounded
+    // adj_n (>= sssp_min_n) reuses adjacency for sinks (including fu >= adj_n) and fresh solves.
+    let _ = diff_build_adj(20u64, other, mut sc)
+    assert diff_bound_with(20u64, edges, 3u32, 4u32, mut sc) is .Some(10)
+    assert sc.sssp_adj_n == 20u64 && sc.sssp_min_n == 28u64
+    let ep_u = sc.adj_stamp.epoch()
     assert diff_bound_with(32u64, edges, 1u32, 3u32, mut sc) is .Some(20)
-    assert sc.sssp_adj_n == 32u64
+    assert sc.sssp_adj_n == 32u64 && sc.adj_stamp.epoch() != ep_u
+    let ep_b = sc.adj_stamp.epoch()
     assert diff_bound_with(32u64, edges, 0u32, 2u32, mut sc) is .Some(2)
-    assert diff_bound_with(32u64, edges, 31u32, 0u32, mut sc) is .None
+    assert diff_bound_with(40u64, edges, 28u32, 0u32, mut sc) is .None
+    assert diff_bound_with(40u64, edges, 39u32, 0u32, mut sc) is .None
+    assert diff_bound_with(40u64, edges, 2u32, 3u32, mut sc) is .Some(10)
+    assert diff_bound_with(40u64, edges, 2u32, 39u32, mut sc) is .None
+    assert sc.sssp_adj_n == 32u64 && sc.adj_stamp.epoch() == ep_b
 
     // Same-length weight and endpoint edits bump sssp_ver and refresh adjacency (28 stops sinking).
     let edited = edges.clone()
@@ -2165,7 +2178,8 @@ test "sssp reuses dense SPFA adjacency per (ver, n) and invalidates cleanly" {
 }
 
 test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead sources" {
-    // 1. vb_add_monotone_bound preserves Strict at y.offset - x.offset == i64.MAX + 1.
+    // 1. facts_proves_le_inner stays monotone at y.offset - x.offset == i64.MAX + 1
+    // (clamping > i64.MAX to i64.MAX, while still rejecting exact deltas < i64.MIN).
     let env_ov = kct_env()
     env_ov.facts.spans = [
         Option.Some(Span.Unsigned { bits: 64, lo: 1, hi: std.u64.MAX }),
@@ -2174,12 +2188,14 @@ test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead 
         Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: std.u64.MAX }),
     ]
     FlowFacts.add_edge(mut env_ov.facts, 0u32, 1u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut env_ov.facts, 1u32, 0u32, 0, 0, BoundKind.Inclusive)
     let x_ov = Aff { root: 0u32, offset: -1, scale: 1 }
     let y_ov = Aff { root: 1u32, offset: std.i64.MAX, scale: 1 }
     let sh = Aff { root: 2u32, offset: 0, scale: 1 }
     let sc_ov = DiffScratch {}
-    assert !vb_proves_u_le(mut sc_ov, env_ov.facts, x_ov, y_ov, BoundKind.Inclusive)
+    assert vb_proves_u_le(mut sc_ov, env_ov.facts, x_ov, y_ov, BoundKind.Inclusive)
     assert vb_proves_u_le(mut sc_ov, env_ov.facts, x_ov, y_ov, BoundKind.Strict)
+    assert !FlowFacts.proves_le_with(env_ov.facts, y_ov, x_ov, BoundKind.Strict, mut sc_ov)
     env_ov.add_gvn.push((3u32, 64u8, y_ov, sh))
     assert vb_add_monotone_bound(mut sc_ov, env_ov, 64u8, x_ov, sh) is .Some((3u32, true))
 
@@ -2199,7 +2215,10 @@ test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead 
     env_m.add_gvn.push((5u32, 64u8, a2, a3))
     assert vb_add_monotone_bound(mut sc_m, env_m, 64u8, a0, a3) is .Some((5u32, true))
     let a4 = Aff { root: 4u32, offset: 0, scale: 1 }
+    let t_before = sc_m.sssp_tick
     assert vb_add_monotone_bound(mut sc_m, env_m, 64u8, a4, a3) is .None
+    // Two matching add_gvn entries: Inclusive fails on each, skipping both Strict queries.
+    assert sc_m.sssp_tick - t_before == 2u64
 
     // 2. vb_proves_span_via_sub and vb_proves_via_sub_sym avoid solving unrelated sources.
     let fs = FlowFacts.new()
@@ -2240,6 +2259,91 @@ test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead 
     FlowFacts.add_edge(mut fs, 5u32, 1u32, 0, 0, BoundKind.Inclusive)
     assert vb_proves_span_via_sub(mut sc_sy1, fs, a0, 1000, 5, a1, 0)
     assert !vb_proves_span_via_sub(mut sc_sy1, fs, a0, 1000, 6, a1, 0)
+
+    // Unreachable shared scaled RHS (sparse > DENSE_DIFF_LIMIT and dense) skips C_i solves.
+    let fsp = FlowFacts.new()
+    let u01 = Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: 1 })
+    let u_hi = Option.Some(Span.Unsigned { bits: 64, lo: 3, hi: std.u64.MAX })
+    let u_d = Option.Some(Span.Unsigned { bits: 64, lo: 1, hi: std.u64.MAX })
+    for _i in 0u64..(DENSE_DIFF_LIMIT + 8u64) { fsp.spans.push(u_hi) }
+    fsp.spans[0] = u01
+    fsp.spans[1] = u01
+    fsp.spans[2] = u01
+    let r2 = Aff { root: 1u32, offset: 0, scale: 2 }
+    let t2 = Aff { root: 2u32, offset: 0, scale: 2 }
+    for k: u32 in 0u32..8u32 {
+        let di = 10u32 + k * 2u32
+        let ci = di + 1u32
+        fsp.spans[di.to_u64()] = u_d
+        FlowFacts.add_sub_rel(mut fsp, di, Aff { root: ci, offset: 0, scale: 1 }, r2)
+        FlowFacts.add_edge(mut fsp, ci, 3u32, 0, 0, BoundKind.Inclusive)
+    }
+    let sc_sparse = DiffScratch {}
+    assert !vb_proves_via_sub_sym(mut sc_sparse, fsp, a0, 1, 0, t2, 0)
+    for k: u32 in 0u32..8u32 {
+        assert kct_count_src(sc_sparse, 11u32 + k * 2u32) == 0u64
+    }
+    // Sparse with 1 lhs_hit and 4 distinct base2 roots still avoids speculative C_i solves.
+    let fsp1 = FlowFacts.new()
+    for _i in 0u64..(DENSE_DIFF_LIMIT + 8u64) { fsp1.spans.push(u) }
+    for k: u32 in 0u32..4u32 {
+        let b = 10u32 + k * 3u32
+        FlowFacts.add_sub_rel(
+            mut fsp1, b,
+            Aff { root: b + 1u32, offset: 0, scale: 1 },
+            Aff { root: b + 2u32, offset: 0, scale: 1 },
+        )
+        FlowFacts.add_edge(mut fsp1, b + 1u32, 3u32, 0, 0, BoundKind.Inclusive)
+    }
+    FlowFacts.add_edge(mut fsp1, 0u32, 10u32, 0, 0, BoundKind.Inclusive)
+    let sc_sp1 = DiffScratch {}
+    assert !vb_proves_via_sub_sym(mut sc_sp1, fsp1, a0, 1000, 0, a1, 0)
+    assert kct_count_src(sc_sp1, 11u32) == 0u64
+    // Dense with 6 lhs_hits (<= SSSP_WAYS) and 1 scaled base2 root skips all C_i solves.
+    let fdn = FlowFacts.new()
+    let u10 = Option.Some(Span.Unsigned { bits: 64, lo: 10, hi: 1000 })
+    for _i in 0u64..40u64 { fdn.spans.push(u10) }
+    fdn.spans[0] = Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: 10 })
+    fdn.spans[1] = Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: 250 })
+    fdn.spans[2] = Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: 250 })
+    FlowFacts.add_sub_rel(
+        mut fdn, 10u32,
+        Aff { root: 11u32, offset: 0, scale: 1 },
+        Aff { root: 1u32, offset: 0, scale: 4 },
+    )
+    FlowFacts.add_edge(mut fdn, 1u32, 39u32, 0, 0, BoundKind.Inclusive)
+    for k: u32 in 1u32..6u32 {
+        let b = 10u32 + k * 3u32
+        FlowFacts.add_sub_rel(
+            mut fdn, b,
+            Aff { root: b + 1u32, offset: 0, scale: 1 },
+            Aff { root: b + 2u32, offset: 0, scale: 1 },
+        )
+        FlowFacts.add_edge(mut fdn, b + 1u32, 39u32, 0, 0, BoundKind.Inclusive)
+    }
+    let sc_dn = DiffScratch {}
+    let t4 = Aff { root: 2u32, offset: 0, scale: 4 }
+    assert !vb_proves_via_sub_sym(mut sc_dn, fdn, a0, 10, 0, t4, 0)
+    for k: u32 in 0u32..6u32 {
+        assert kct_count_src(sc_dn, 11u32 + k * 3u32) == 0u64
+    }
+    // budget == 1 with no span-only d_r skips speculative graph probes completely.
+    let rels_b1: Vec<(SubRel, u64, u64, u64, u64, u64, u64)> = [
+        (fdn.sub_rels[1], 10, 1000, 10, 1000, 10, 1000),
+        (fdn.sub_rels[2], 10, 1000, 10, 1000, 10, 1000),
+    ]
+    let hits_b1: Vec<(u64, Option<i64>, Option<i64>)> = [(0u64, .Some(0), .None)]
+    let b1 = 1u64
+    let sy1 = false
+    let tk1 = sc_dn.sssp_tick
+    assert vb_sub_sym_i2_ok(fdn, 40u64, rels_b1, hits_b1, a2, 0, mut b1, mut sc_dn, mut sy1) == 0u64
+    assert b1 == 1u64 && sc_dn.sssp_tick == tk1
+    // Exhausting the speculative lookup cap returns all of need (keeps unexamined i2 eligible).
+    rels_b1.push((fdn.sub_rels[3], 10, 1000, 10, 1000, 10, 1000))
+    rels_b1.push((fdn.sub_rels[4], 10, 1000, 10, 1000, 10, 1000))
+    let b2 = 2u64
+    let m2 = vb_sub_sym_i2_ok(fdn, 40u64, rels_b1, hits_b1, a2, 0, mut b2, mut sc_dn, mut sy1)
+    assert m2 == 15u64 && b2 == 1u64 && sc_dn.sssp_tick - tk1 == 2u64
 
     // 3. facts_proves_scaled_bridge skips e2.b solves when lhs_root cannot reach any e1.a,
     // and keeps exact mul (div_mode=false) and div (div_mode=true) bounds.
