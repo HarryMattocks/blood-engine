@@ -91,3 +91,27 @@ priv fn ffi_ptr_step(addr: u64, n: u64, size: u64) -> u64 {
     ffi_ptr_nonnull(addr)
     addr + n * size
 }
+
+/// Moves an owned value, such as a whole program's state, into C memory of at least
+/// `std.mem.size_of<T>()` bytes. What was there is forgotten, not dropped: pair each `put` with one
+/// [[MutPtr.take]]. This is how state reaches a callback that C runs: `put` before the C call,
+/// work on it in the callback through [[MutPtr.with]], `take` after the call.
+pub fn MutPtr.put<T: std.Storable + ?Discard>(p: MutPtr<T>, move value: T) needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.cell_store_at<T>(p.addr, move value)
+}
+
+/// Moves the value [[MutPtr.put]] left here back out. The memory holds nothing afterwards.
+pub fn MutPtr.take<T: std.Storable + ?Discard>(p: MutPtr<T>) -> T needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.cell_load_at<T>(p.addr)
+}
+
+/// Works in place on the value [[MutPtr.put]] left here. The caller keeps every other view of it
+/// from being used meanwhile.
+@inline
+pub fn MutPtr.with<T, R>(p: MutPtr<T>, body: |mut T| -> R from {}) -> R needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    let held: [T] = std.rt.rt_slice_mut_at<T>(p.addr)
+    body(mut held[0])
+}
