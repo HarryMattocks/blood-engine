@@ -119,6 +119,40 @@ test "rowid IN and OR preserve affinity, intersection, direct gate, and prepared
         assert tpd_fmt(db.query_params(eq_in, [.Int(5)])?) == "5"
         assert db.reads.len() == 1
         assert tpd_fmt(db.query_params(eq_in, [.Int(2)])?) == ""
+        // Separate ix_tc_b keeps direct-read cache for id = ? and SelectPlan for id/a/u = ?.
+        let _ = db.exec("""
+            CREATE TABLE tc (id INTEGER PRIMARY KEY, a INTEGER, u INTEGER, b INTEGER);
+            CREATE INDEX ix_tc_a ON tc (a); CREATE UNIQUE INDEX ix_tc_u ON tc (u);
+            CREATE INDEX ix_tc_b ON tc (b);
+            INSERT INTO tc VALUES (1, 7, 100, 10), (5, 7, 200, 20), (6, 7, 300, 99);
+            """)?
+        let id_b = "SELECT id FROM tc WHERE id = ? AND b IN (10, 20)"
+        let a_b = "SELECT id FROM tc WHERE a = ? AND b IN (10, 20)"
+        db.reads.clear()
+        assert tpd_fmt(db.query_params(id_b, [.Int(5)])?) == "5"
+        assert db.reads.len() == 1
+        assert db.reads[0].sql == id_b
+        assert tpd_fmt(db.query_params(id_b, [.Int(6)])?) == ""
+        db.reads.clear()
+        let _ = db.query_params(a_b, [.Int(7)])?
+        assert db.reads.len() == 0
+        let no_args: [OwnedVal] = []
+        for (sql, args, want_sel, want) in [
+            (id_b, [OwnedVal.Int(5)][..], true, "5\n"),
+            (a_b, [OwnedVal.Int(7)][..], true, "1\n5\n"),
+            ("SELECT id FROM tc WHERE u = ? AND b IN (10, 20)",
+                [OwnedVal.Int(200)][..], true, "5\n"),
+            ("SELECT id FROM tc WHERE b IN (10, 20)", no_args, false, "1\n5\n"),
+            ("SELECT id FROM tc INDEXED BY ix_tc_b WHERE b IN (10, 20)", no_args, false, "1\n5\n"),
+            ("SELECT id FROM tc WHERE id > ? AND b IN (10, 20)",
+                [OwnedVal.Int(1)][..], false, "5\n"),
+        ] {
+            let st = db.prepare(sql)?
+            let is_sel = st.plan.body is .Select
+            checked_finish(move st, mut db)?
+            assert is_sel == want_sel
+            assert fs_prepared(mut db, sql, args)? == want
+        }
         // Physical probe marks empty, singleton, and multi-key list seeks as .Optional.
         fresh_catalog(mut db.session)?
         let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
@@ -740,5 +774,85 @@ test "secondary parity, clipping, prepared reads, and WITHOUT ROWID sorted IN an
         let w_mix = db.query("SELECT k FROM wr WHERE k IN (1, '1')")?
         assert w_mix.outcome.plan is .PrimaryIndex
         assert tpd_fmt(w_mix) == "1"
+    }
+}
+
+test "disjunctive literal dedup bounds byte comparisons and unique-class sort" {
+    let key = IndexKey { column: 0, coll: .Binary, desc: false }
+    let tgt = DisjTarget.Column(key, .Text)
+    let pool: Vec<u8> = []
+    pool.reserve(MAX_SQL_BYTES + 1)
+    for _ in 0..MAX_SQL_BYTES + 1 { pool.push('a') }
+    let lits = pool.view_of()
+    let small: Vec<Val> = []
+    for v in [
+        Val.Int(7), .Int(7), .Real(0.0), .Real(-0.0), .Real(1.5), .Real(1.5),
+        .LitText { off: 0, len: 32 }, .LitText { off: 32, len: 32 }, .LitBlob { off: 0, len: 32 },
+    ] { assert push_disj_val(lits, tgt, v, 64, mut small) }
+    assert small.len() == 6
+    let rep: Vec<Val> = []
+    for i in 0..264u32 {
+        let slot = if i < 64 { i } else { 63 }
+        assert push_disj_val(lits, tgt, .LitText { off: slot * 300, len: 300 }, 64, mut rep)
+    }
+    assert rep.len() == 64
+    let half = (MAX_SQL_BYTES / 2).to_u32()
+    let one_big: Vec<Val> = []
+    for _ in 0..80 { one_big.push(.LitText { off: 0, len: half + 100 }) }
+    assert sort_dedup_unique_class(lits, .Text, key, mut one_big)
+    assert one_big.len() == 1
+    let at_cap: Vec<Val> = []
+    for _ in 0..40 {
+        at_cap.push(.LitText { off: 0, len: half })
+        at_cap.push(.LitText { off: half, len: half })
+    }
+    assert sort_dedup_unique_class(lits, .Text, key, mut at_cap)
+    assert at_cap.len() == 1
+    let over_t: Vec<Val> = [.LitText { off: 0, len: half }, .LitText { off: half, len: half + 1 }]
+    let over_b: Vec<Val> = [.LitBlob { off: 0, len: half }, .LitBlob { off: half, len: half + 1 }]
+    let mixed: Vec<Val> = [.LitText { off: 0, len: 4 }, .LitBlob { off: 0, len: 4 }]
+    assert !sort_dedup_unique_class(lits, .Text, key, mut over_t)
+    assert !sort_dedup_unique_class(lits, .Blob, key, mut over_b)
+    assert !sort_dedup_unique_class(lits, .None, key, mut mixed)
+    // RTRIM trims trailing spaces once per distinct span before sorting.
+    let rt_buf: Vec<u8> = ['m']
+    for _ in 0..4096 { rt_buf.push(' ') }
+    rt_buf.push('z')
+    rt_buf.push('a')
+    let rt_key = IndexKey { column: 0, coll: .RTrim, desc: false }
+    let rt: Vec<Val> = [
+        .LitText { off: 0, len: 4097 }, .LitText { off: 4097, len: 1 },
+        .LitText { off: 4098, len: 1 }, .LitText { off: 0, len: 3 },
+    ]
+    assert sort_dedup_unique_class(rt_buf.view_of(), .Text, rt_key, mut rt)
+    assert rt.len() == 3
+    assert lit_span(rt[0]) == (4098, 1)
+    assert lit_span(rt[1]) == (0, 1)
+    assert lit_span(rt[2]) == (4097, 1)
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/disj_big.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE rs (id INTEGER PRIMARY KEY, s TEXT); CREATE INDEX ix_rs ON rs (s);
+            CREATE TABLE ws (s TEXT PRIMARY KEY) WITHOUT ROWID;
+            """)?
+        let s512 = own_bytes(lits[0..512])
+        let _ = fs_prepared(mut db, "INSERT INTO rs VALUES (1, ?1)", [.Text(s512.clone())])?
+        let rs_sql = "SELECT id FROM rs WHERE s IN (?1, ?2)"
+        let got = db.query_params(rs_sql, [.Text(s512.clone()), .Text(s512)])?
+        assert got.outcome.plan is .IndexEq
+        assert tpd_fmt(got) == "1"
+        let s_hi = own_bytes(lits[0..(half + 1).to_u64()])
+        let ws_sql = "SELECT s FROM ws WHERE s IN (?1, ?2)"
+        let wr = db.query_params(ws_sql, [.Text(s_hi.clone()), .Text(s_hi)])?
+        assert wr.outcome.plan is .PrimaryIndex
+        assert wr.rows.len() == 0
+        let _ = db.exec("""
+            CREATE TABLE wrt (s TEXT COLLATE RTRIM PRIMARY KEY) WITHOUT ROWID;
+            INSERT INTO wrt VALUES ('m   ');
+            """)?
+        let wr_rt = db.query("SELECT s FROM wrt WHERE s IN ('m', 'm     ', 'a')")?
+        assert wr_rt.outcome.plan is .IndexEq
+        assert tpd_fmt(wr_rt) == "m   "
     }
 }

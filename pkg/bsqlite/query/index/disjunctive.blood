@@ -131,6 +131,31 @@ priv fn target_bin_other(
     }
 }
 
+/// Maximum `LitText`/`LitBlob` byte length compared by content during the
+/// `push_disj_val` small-list dedup pass. Larger literals still deduplicate by
+/// `O(1)` `(off, len)` span identity; remaining duplicates collapse later.
+priv const DISJ_DEDUP_MAX_BYTES: u32 = 256
+
+/// `O(1)` literal identity without reading `lits` bytes.
+priv fn same_lit_handle(a: Val, b: Val) -> bool {
+    match a {
+        .Int(x) => b is .Int(y) && x == y,
+        .Real(x) => b is .Real(y) && !std.f64.is_nan(x) && x.to_bits() == y.to_bits(),
+        .LitText { off: ao, len: al } =>
+            b is .LitText { off: bo, len: bl } && ao == bo && al == bl,
+        .LitBlob { off: ao, len: al } =>
+            b is .LitBlob { off: bo, len: bl } && ao == bo && al == bl,
+        .Null | .Text | .Blob | .AggText | .AggBlob | .JsonText => false,
+    }
+}
+
+priv fn lit_span(v: Val) -> (u32, u32) {
+    match v {
+        .LitText { off, len } | .LitBlob { off, len } => (off, len),
+        .Null | .Int | .Real | .Text | .Blob | .AggText | .AggBlob | .JsonText => (0, 0),
+    }
+}
+
 priv fn push_disj_val(
     lits: [u8], target: DisjTarget, v: Val, max_keys: u64, mut out: Vec<Val>,
 ) -> bool {
@@ -158,7 +183,16 @@ priv fn push_disj_val(
     }
     if out.len() <= 64 {
         for prev in out {
-            if same_lit_exact(lits, prev, kept) { return true }
+            if same_lit_handle(prev, kept) { return true }
+        }
+        let check_bytes = match kept {
+            .LitText { len, .. } | .LitBlob { len, .. } => len <= DISJ_DEDUP_MAX_BYTES,
+            .Null | .Int | .Real | .Text | .Blob | .AggText | .AggBlob | .JsonText => false,
+        }
+        if check_bytes {
+            for prev in out {
+                if same_lit_exact(lits, prev, kept) { return true }
+            }
         }
     }
     if out.len() >= max_keys { return false }
@@ -344,13 +378,41 @@ priv fn sort_dedup_unique_class(
     for i in 1..vals.len() {
         if val_lit_class(vals[i]) != .Some(cls) { return false }
     }
+    if cls is .Text | .Blob {
+        // Every element shares `cls` (all `LitText` or all `LitBlob`), so
+        // `(off, len)` collapses repeated pool spans with zero byte reads.
+        vals.sort_by { a, b =>
+            let (ao, al) = lit_span(a)
+            let (bo, bl) = lit_span(b)
+            if ao != bo { ao.cmp(bo) } else { al.cmp(bl) }
+        }
+        vals.dedup_by { a, b => same_lit_handle(a, b) }
+        if vals.len() <= 1 { return true }
+        let total_bytes: u64 = 0
+        for v in vals {
+            total_bytes = total_bytes.saturating_add(lit_span(v).1.to_u64())
+            if total_bytes > MAX_SQL_BYTES { return false }
+        }
+        if cls is .Text && key.coll is .RTrim {
+            // Trim trailing spaces once per distinct span so merge comparisons
+            // stay O(min(len_a, len_b)) instead of rescanning padded literals.
+            for i in 0..vals.len() {
+                let (off, len) = lit_span(vals[i])
+                let o = off.to_u64()
+                let l = len.to_u64()
+                if o > lits.len() || l > lits.len() - o { return false }
+                vals[i] = .LitText { off, len: rtrim_len(lits[o..o + l]).to_u32() }
+            }
+        }
+    }
+    let sort_coll = if cls is .Text && key.coll is .RTrim { Collation.Binary } else { key.coll }
     let buf = Buf { row: b"", lits, agg: b"" }
     vals.sort_by { a, b =>
-        let ord = compare(a, .None, b, .None, key.coll, buf) ?? .Equal
+        let ord = compare(a, .None, b, .None, sort_coll, buf) ?? .Equal
         apply_desc(ord, key.desc)
     }
     vals.dedup_by { a, b =>
-        compare(a, .None, b, .None, key.coll, buf) is .Some(.Equal)
+        compare(a, .None, b, .None, sort_coll, buf) is .Some(.Equal)
     }
     true
 }
@@ -399,22 +461,22 @@ priv fn extract_col_in_or(
     best
 }
 
-/// True when a rowid-table secondary `IN`/`OR` index plan applies, so prepared
-/// streaming reads route through `probe_physical_index` (keeping `WITHOUT ROWID`
-/// streaming reads on their existing pull cursor).
-priv fn has_secondary_disjunction(
-    s: Schema, q: Query, t: TableRef, existing: Option<IndexPlan>, auto_cap: u64,
-) -> bool fails { Error } {
-    if t.without_rowid { return false }
-    let .Some(fe) = q.filter else { return false }
-    if !has_disjunctive_conjunct(q, fe, 0) { return false }
+/// Choose a rowid-table secondary `IN`/`OR` index plan when `existing` does not
+/// already prove a unique equality, shared by `select_plan` and
+/// `probe_physical_index` (keeping `WITHOUT ROWID` streaming reads on their
+/// existing pull cursor).
+priv fn select_secondary_disjunction(
+    s: Schema, q: Query, t: TableRef, existing: Option<IndexPlan>, max_keys: u64,
+) -> Option<DisjunctiveIndex> fails { Error } {
+    if t.without_rowid { return .None }
+    let .Some(fe) = q.filter else { return .None }
     let allow = match existing {
         .None => true,
         .Some(ix) => ix.access is .All || !ix.unique_eq,
     }
-    if !allow { return false }
-    let lim = DisjunctiveLimit { max_keys: auto_cap, dedup: .RowidPost }
-    choose_index_with(s, q, t, .Some(lim), existing)?.1 is .Some
+    if !allow || !has_disjunctive_conjunct(q, fe, 0) { return .None }
+    let lim = DisjunctiveLimit { max_keys, dedup: .RowidPost }
+    choose_index_with(s, q, t, .Some(lim), existing)?.1
 }
 
 /// True when a rowid-table parameterized `ix` chosen by `select_plan` can be

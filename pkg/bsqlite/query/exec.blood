@@ -942,32 +942,25 @@ priv fn probe_physical_index(
                 }
             }
         }
-        let allow_sec = match index {
-            .None => true,
-            .Some(ix) => ix.access is .All || !ix.unique_eq,
-        }
-        if allow_sec && has_disjunctive_conjunct(q, fe, 0) {
-            let cap = if forced && fallback is .ProbeIndex { MAX_INDEX_IDS } else { auto_cap }
-            let lim = DisjunctiveLimit { max_keys: cap, dedup: .RowidPost }
-            if choose_index_with(s, q, t, .Some(lim), index)?.1 is .Some(disj) {
-                if disj.values.len() == 0 {
+        let cap = if forced && fallback is .ProbeIndex { MAX_INDEX_IDS } else { auto_cap }
+        if select_secondary_disjunction(s, q, t, index, cap)? is .Some(disj) {
+            if disj.values.len() == 0 {
+                return .Rowids {
+                    ids: [], plan: Plan.RowidRange(RowRange { lo: 1, hi: 0 }),
+                    trimmed: false, presence: .Optional, cap,
+                }
+            }
+            match probe_disjunctive_rowids(mut p, disj, q.lits.view_of(), range, cap)? {
+                .Collected(ids, plan) => {
+                    if q.row_order ?? false { ids.reverse() }
                     return .Rowids {
-                        ids: [], plan: Plan.RowidRange(RowRange { lo: 1, hi: 0 }),
-                        trimmed: false, presence: .Optional, cap,
+                        ids: move ids, plan, trimmed: false, presence: .Required, cap,
                     }
                 }
-                match probe_disjunctive_rowids(mut p, disj, q.lits.view_of(), range, cap)? {
-                    .Collected(ids, plan) => {
-                        if q.row_order ?? false { ids.reverse() }
-                        return .Rowids {
-                            ids: move ids, plan, trimmed: false, presence: .Required, cap,
-                        }
-                    }
-                    // Fall through to `index` under `.ProbeIndex` (which can apply
-                    // `trim_index_order` and enforces `Error.ResourceLimit` when
-                    // forced), or return `.Fallback` so `.StreamIndex` streams it.
-                    .Exceeded => (),
-                }
+                // Fall through to `index` under `.ProbeIndex` (which can apply
+                // `trim_index_order` and enforces `Error.ResourceLimit` when
+                // forced), or return `.Fallback` so `.StreamIndex` streams it.
+                .Exceeded => (),
             }
         }
     }
