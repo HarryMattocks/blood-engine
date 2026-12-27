@@ -1030,45 +1030,98 @@ reject_stage_output_collisions() {
     done
 }
 
-# Print "dev:ino" for an existing directory (GNU/MSYS stat -c or BSD/macOS stat -f).
-# Fails closed when stat fails or reports a missing/zero inode.
-stage_dir_id() {
-    _sdi_p=$1
-    if _sdi_out=$(stat -L -c '%d:%i' -- "$_sdi_p" 2>/dev/null); then
-        :
-    elif _sdi_out=$(stat -L -f '%d:%i' -- "$_sdi_p" 2>/dev/null); then
-        :
+# Validate a single "dev:ino" token (non-negative decimal dev, positive decimal inode).
+stage_valid_dir_id() {
+    case $1 in
+        [0-9]*:[1-9]|[0-9]*:[1-9][0-9]*)
+            case $1 in
+                *:*:*|*[!0-9:]*) return 1 ;;
+            esac
+            return 0 ;;
+    esac
+    return 1
+}
+
+# Detect GNU/MSYS (-c) or BSD/macOS (-f) stat format flag; fails closed if neither works.
+stage_stat_flag() {
+    if _ssf_out=$(stat -L -c '%d:%i' -- / 2>/dev/null) && stage_valid_dir_id "$_ssf_out"; then
+        printf '%s\n' -c
+    elif _ssf_out=$(stat -L -f '%d:%i' -- / 2>/dev/null) && stage_valid_dir_id "$_ssf_out"; then
+        printf '%s\n' -f
     else
         return 1
     fi
-    case $_sdi_out in
-        [0-9]*:[1-9]|[0-9]*:[1-9][0-9]*)
-            case $_sdi_out in
-                *:*:*|*[!0-9:]*) return 1 ;;
-            esac
-            ;;
-        *) return 1 ;;
-    esac
+}
+
+# Print "dev:ino" for an existing directory; fails closed on error or missing/zero inode.
+# Caller sets stage_stat_fmt via stage_stat_flag.
+stage_dir_id() {
+    _sdi_out=$(stat -L "$stage_stat_fmt" '%d:%i' -- "$1" 2>/dev/null) || return 1
+    stage_valid_dir_id "$_sdi_out" || return 1
     printf '%s\n' "$_sdi_out"
 }
 
-# Return 0 if $1 (when an existing directory) or any existing ancestor has file id $2,
-# 1 if none match, or 2 if an existing directory cannot be inspected (fail closed).
-stage_has_ancestor_id() {
-    _shai_cur=$1
-    _shai_want=$2
+# Print "dev:ino" (one per line) for $1 (when an existing directory) and each existing ancestor.
+stage_ancestor_ids() {
+    _sai_cur=$1
     while :; do
-        if [ -d "$_shai_cur" ]; then
-            _shai_id=$(stage_dir_id "$_shai_cur") || return 2
-            [ "$_shai_id" != "$_shai_want" ] || return 0
+        if [ -d "$_sai_cur" ]; then
+            stage_dir_id "$_sai_cur" || return 1
         fi
-        case $_shai_cur in
-            /|''|[A-Za-z]:|[A-Za-z]:/) return 1 ;;
+        case $_sai_cur in
+            /|''|[A-Za-z]:|[A-Za-z]:/) return 0 ;;
         esac
-        _shai_next=$(dirname -- "$_shai_cur") || return 2
-        [ "$_shai_next" != "$_shai_cur" ] || return 1
-        _shai_cur=$_shai_next
+        _sai_next=$(dirname -- "$_sai_cur") || return 1
+        [ "$_sai_next" != "$_sai_cur" ] || return 0
+        _sai_cur=$_sai_next
     done
+}
+
+# Print "dev:ino" (one per line) for every non-symlink directory under $1 (inclusive).
+# Pass "xdev" as $2 to stop descending past cross-filesystem mount points while still emitting
+# each mount point's own "dev:ino". Directory names are never parsed (safe for spaces/NL/CR).
+stage_tree_dir_ids() {
+    _stdi_dir=$1
+    _stdi_mode=${2:-all}
+    if [ "$_stdi_mode" = xdev ]; then
+        _stdi_out=$(find -P "$_stdi_dir" -xdev -type d -exec stat -L "$stage_stat_fmt" '%d:%i' -- {} + 2>/dev/null) || return 1
+    else
+        _stdi_out=$(find -P "$_stdi_dir" -type d -exec stat -L "$stage_stat_fmt" '%d:%i' -- {} + 2>/dev/null) || return 1
+    fi
+    case $_stdi_out in
+        ''|"$nl"*|*"$nl$nl"*) return 1 ;;
+    esac
+    (
+        IFS=$nl; set -f
+        for _stdi_id in $_stdi_out; do
+            stage_valid_dir_id "$_stdi_id" || exit 1
+        done
+    ) || return 1
+    printf '%s\n' "$_stdi_out"
+}
+
+# Return 0 if any newline-separated token in $1 appears in $2; 1 otherwise.
+stage_ids_intersect() {
+    (
+        IFS=$nl; set -f
+        for _sii_id in $1; do
+            case "${nl}${2}${nl}" in
+                *"${nl}${_sii_id}${nl}"*) exit 0 ;;
+            esac
+        done
+        exit 1
+    )
+}
+
+# Return 0 if every newline-separated "dev:ino" in $1 has device $2; 1 otherwise.
+stage_ids_same_dev() {
+    (
+        IFS=$nl; set -f
+        for _sisd_id in $1; do
+            [ "${_sisd_id%%:*}" = "$2" ] || exit 1
+        done
+        exit 0
+    )
 }
 
 reject_stage_source_collisions() {
@@ -1081,22 +1134,33 @@ reject_stage_source_collisions() {
         *) _rssc_abs="$_rssc_cwd/$_rssc_raw" ;;
     esac
     _rssc_abs_ns=${_rssc_abs%/}
+    _rssc_abs_dir=${_rssc_abs_ns:-/}
     _rssc_root_cmp=$(stage_cmp_path "$_rssc_root" "$_rssc_cwd") || die "cannot normalize root path"
     _rssc_root_ns=${_rssc_root_cmp%/}
+    stage_stat_fmt=$(stage_stat_flag) || die "cannot inspect directory identity"
+    _rssc_out_anc=$(stage_ancestor_ids "$_rssc_abs_dir") || die "cannot inspect share-out directory: $_rssc_raw"
+    _rssc_share_dev=
+    if [ -d "$_rssc_abs_dir" ]; then
+        _rssc_share_id=$(stage_dir_id "$_rssc_abs_dir") || die "cannot inspect share-out directory: $_rssc_raw"
+        _rssc_share_dev=${_rssc_share_id%%:*}
+    fi
+    _rssc_prot=
     for _rssc_rel in docs/guide skills/blood releases/migrations; do
         _rssc_src="$_rssc_root_ns/$_rssc_rel"
         _rssc_src_path="$_rssc_root/$_rssc_rel"
         _rssc_src_phys=
-        _rssc_src_id=
         if [ -d "$_rssc_src_path" ]; then
             _rssc_real=$(cd_phys "$_rssc_src_path") || die "cannot resolve source directory: $_rssc_src_path"
             _rssc_src_phys=$(stage_cmp_path "$_rssc_real" "$_rssc_cwd") || die "cannot normalize source directory: $_rssc_src_path"
             _rssc_src_phys=${_rssc_src_phys%/}
-            _rssc_src_id=$(stage_dir_id "$_rssc_real") || die "cannot inspect source directory: $_rssc_src_path"
-            _rssc_rc=0
-            stage_has_ancestor_id "${_rssc_abs_ns:-/}" "$_rssc_src_id" || _rssc_rc=$?
-            [ "$_rssc_rc" -ne 0 ] || die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw"
-            [ "$_rssc_rc" -eq 1 ] || die "cannot inspect share-out directory: $_rssc_raw"
+            _rssc_src_tree=$(stage_tree_dir_ids "$_rssc_real" all) || die "cannot inspect source directory: $_rssc_src_path"
+            if stage_ids_intersect "$_rssc_out_anc" "$_rssc_src_tree"; then
+                die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw"
+            fi
+            _rssc_src_anc=$(stage_ancestor_ids "$_rssc_real") || die "cannot inspect source directory: $_rssc_src_path"
+            _rssc_prot="${_rssc_prot}${nl}${_rssc_src_tree}${nl}${_rssc_src_anc}"
+        elif [ -d "${_rssc_src_path%/*}" ] && [ ! -x "${_rssc_src_path%/*}" ]; then
+            die "cannot inspect source directory: $_rssc_src_path"
         fi
         for _rssc_sub in skill migrations guide; do
             _rssc_out="$_rssc_base/$_rssc_sub"
@@ -1111,15 +1175,26 @@ reject_stage_source_collisions() {
                         die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw" ;;
                 esac
             done
-            _rssc_out_path="$_rssc_abs_ns/$_rssc_sub"
-            if [ -n "$_rssc_src_id" ] && [ -d "$_rssc_out_path" ]; then
-                _rssc_out_id=$(stage_dir_id "$_rssc_out_path") || die "cannot inspect share-out directory: $_rssc_out_path"
-                _rssc_rc=0
-                stage_has_ancestor_id "$_rssc_real" "$_rssc_out_id" || _rssc_rc=$?
-                [ "$_rssc_rc" -ne 0 ] || die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_raw"
-                [ "$_rssc_rc" -eq 1 ] || die "cannot inspect source directory: $_rssc_src_path"
-            fi
         done
+    done
+    for _rssc_sub in skill migrations guide; do
+        _rssc_out_path="$_rssc_abs_ns/$_rssc_sub"
+        if [ -L "$_rssc_out_path" ]; then
+            if [ -d "$_rssc_out_path" ]; then
+                _rssc_out_id=$(stage_dir_id "$_rssc_out_path") || die "cannot inspect share-out directory: $_rssc_out_path"
+                if stage_ids_intersect "$_rssc_out_id" "$_rssc_prot"; then
+                    die "refusing share-out overlapping source directory: $_rssc_out_path"
+                fi
+            fi
+        elif [ -d "$_rssc_out_path" ]; then
+            _rssc_out_ids=$(stage_tree_dir_ids "$_rssc_out_path" xdev) || die "cannot inspect staged directory: $_rssc_out_path"
+            if stage_ids_intersect "$_rssc_out_ids" "$_rssc_prot"; then
+                die "refusing share-out overlapping source directory: $_rssc_out_path"
+            fi
+            if [ -z "$_rssc_share_dev" ] || ! stage_ids_same_dev "$_rssc_out_ids" "$_rssc_share_dev"; then
+                die "refusing share-out crossing filesystem boundary: $_rssc_out_path"
+            fi
+        fi
     done
 }
 
@@ -1329,7 +1404,13 @@ mode_stage() {
     reject_stage_source_collisions "$_share_phys" "$_root" "$_cwd_phys" "$share_out"
 
     make_work
-    rm -rf -- "$share_out/skill" "$share_out/migrations" "$share_out/guide" || die "cannot clear share-out"
+    for _sd in skill migrations guide; do
+        if [ -L "${share_out:?}/$_sd" ]; then
+            rm -f -- "${share_out:?}/$_sd" || die "cannot clear share-out"
+        else
+            rm -rf -- "${share_out:?}/$_sd" || die "cannot clear share-out"
+        fi
+    done
     mkdir -p -- "$share_out/skill" "$share_out/migrations" "$share_out/guide" || die "cannot create share-out directories"
 
     _skill_src=$_root/skills/blood

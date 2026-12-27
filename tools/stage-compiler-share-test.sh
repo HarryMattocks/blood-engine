@@ -831,12 +831,19 @@ printf '# Bind keep\n' > "$work/bind-docs/guide/keep.md" || exit 2
 printf '# Bind anc keep\n' > "$work/bind-anc/guide/keep.md" || exit 2
 cat > "$work/stat-shim/stat" <<'EOF'
 #!/bin/sh
-for last do :; done
-if [ "${STAT_ZERO_INO:-}" = 1 ] && [ "$last" = "${ALIAS_FROM:-}" ]; then
-    printf "1:0\n"; exit 0
-fi
-if [ -n "${ALIAS_FROM:-}" ] && [ "$#" -eq 5 ] && [ "$last" = "$ALIAS_FROM" ]; then
-    set -- "$1" "$2" "$3" "$4" "$ALIAS_TO"
+if [ "$#" -ge 5 ] && [ "$4" = "--" ]; then
+    f1=$1; f2=$2; f3=$3; shift 4
+    for p in "$@"; do
+        if [ -n "${ALIAS_FROM:-}" ] && [ "$p" = "$ALIAS_FROM" ]; then
+            if [ -n "${STAT_FAKE_ID:-}" ]; then
+                printf '%s\n' "$STAT_FAKE_ID"
+                continue
+            fi
+            p=$ALIAS_TO
+        fi
+        "$REAL_STAT" "$f1" "$f2" "$f3" -- "$p" || exit $?
+    done
+    exit 0
 fi
 exec "$REAL_STAT" "$@"
 EOF
@@ -848,7 +855,7 @@ run_bad "--stage refuses bind-mount alias of docs/guide" env PATH="$work/stat-sh
     REAL_STAT="$real_stat" ALIAS_FROM="$bind_docs_phys/guide" ALIAS_TO="$r_guide_phys/docs/guide" \
     sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
     --share-out "$bind_docs_phys" --readme-out "$work/guide-alias/README.md"
-assert_ok "bind-mount alias error names overlap" grep -qF "overlapping source directory docs/guide" "$last_err"
+assert_ok "bind-mount alias error names overlap" grep -qF "overlapping source directory" "$last_err"
 assert_ok "bind-mount alias guide/keep.md survives refusal" test -f "$bind_docs_phys/guide/keep.md"
 run_bad "--stage refuses --share-out nested inside bind-mount alias of docs/guide" env PATH="$work/stat-shim:$PATH" \
     REAL_STAT="$real_stat" ALIAS_FROM="$bind_docs_phys/guide" ALIAS_TO="$r_guide_phys/docs/guide" \
@@ -863,10 +870,70 @@ run_bad "--stage refuses --share-out whose guide subdir aliases a source ancesto
 assert_ok "bind-mount ancestor error names overlap" grep -qF "overlapping source directory" "$last_err"
 assert_ok "bind-mount ancestor guide/keep.md survives refusal" test -f "$bind_anc_phys/guide/keep.md"
 run_bad "--stage fails closed when stat reports zero inode" env PATH="$work/stat-shim:$PATH" \
-    REAL_STAT="$real_stat" STAT_ZERO_INO=1 ALIAS_FROM="$bind_docs_phys/guide" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID=1:0 ALIAS_FROM="$bind_docs_phys/guide" \
     sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
     --share-out "$bind_docs_phys" --readme-out "$work/guide-alias/README.md"
 assert_ok "zero-inode refusal preserves guide/keep.md" test -f "$bind_docs_phys/guide/keep.md"
+mkdir -p "$work/bind-desc/guide/old" "$work/bind-refs" "$work/guide-sym-target" "$work/guide-sym-share" || exit 2
+printf '# Desc keep\n' > "$work/bind-desc/guide/old/keep.md" || exit 2
+printf '# Sym keep\n' > "$work/guide-sym-target/keep.md" || exit 2
+ln -s "$work/guide-sym-target" "$work/guide-sym-share/guide" || exit 2
+bind_desc_phys=$(CDPATH='' cd -P -- "$work/bind-desc" && pwd -P) || exit 2
+bind_refs_phys=$(CDPATH='' cd -P -- "$work/bind-refs" && pwd -P) || exit 2
+for alias_target in "$r_guide_phys/docs/guide" "$r_guide_phys" "$r_guide_phys/skills/blood/references"; do
+    run_bad "--stage refuses descendant alias below guide ($alias_target)" env PATH="$work/stat-shim:$PATH" \
+        REAL_STAT="$real_stat" ALIAS_FROM="$bind_desc_phys/guide/old" ALIAS_TO="$alias_target" \
+        sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+    assert_ok "descendant alias error names overlap" grep -qF "overlapping source directory" "$last_err"
+    assert_ok "descendant alias sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+done
+run_bad "--stage refuses --share-out aliasing source subdir" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" ALIAS_FROM="$bind_refs_phys" ALIAS_TO="$r_guide_phys/skills/blood/references" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_refs_phys/newsub" --readme-out "$work/guide-alias/README.md"
+assert_ok "source-subdir alias error names overlap" grep -qF "overlapping source directory skills/blood" "$last_err"
+assert_false "no subdir created inside source-subdir alias" test -e "$bind_refs_phys/newsub"
+run_bad "--stage refuses cross-filesystem mount below guide" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID=999999999999:42 ALIAS_FROM="$bind_desc_phys/guide/old" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "cross-fs error names filesystem boundary" grep -qF "crossing filesystem boundary" "$last_err"
+assert_ok "cross-fs sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+run_bad "--stage fails closed on zero inode below guide" env PATH="$work/stat-shim:$PATH" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID=1:0 ALIAS_FROM="$bind_desc_phys/guide/old" \
+    sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "descendant zero-inode refusal preserves sentinel" test -f "$bind_desc_phys/guide/old/keep.md"
+nl_dir=$(printf '%s/guide/a\nb' "$bind_desc_phys")
+if mkdir "$nl_dir" 2>/dev/null; then
+    printf '# NL keep\n' > "$nl_dir/keep.md" || exit 2
+    run_bad "--stage refuses newline-named descendant alias below guide" env PATH="$work/stat-shim:$PATH" \
+        REAL_STAT="$real_stat" ALIAS_FROM="$nl_dir" ALIAS_TO="$r_guide_phys/docs/guide" \
+        sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+    assert_ok "newline-named alias error names overlap" grep -qF "overlapping source directory" "$last_err"
+    assert_ok "newline-named alias sentinel survives refusal" test -f "$nl_dir/keep.md"
+    rm -rf -- "$nl_dir" || exit 2
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$bind_desc_phys/guide/old" || exit 2
+    if ! ls "$bind_desc_phys/guide/old" >/dev/null 2>&1; then
+        run_bad "--stage fails closed on unreadable subdir below guide" sh "$stage" --stage \
+            --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+            --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+        chmod 0755 "$bind_desc_phys/guide/old" || exit 2
+        assert_ok "unreadable subdir sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+    else
+        chmod 0755 "$bind_desc_phys/guide/old" || exit 2
+    fi
+fi
+run_ok "--stage unlinks unrelated symlinked share-out/guide without traversing" sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-sym-share" --readme-out "$work/guide-sym-readme/README.md"
+assert_ok "symlink target keep.md untouched" test -f "$work/guide-sym-target/keep.md"
+assert_ok "share-out/guide replaced by real directory" test -d "$work/guide-sym-share/guide"
+assert_false "share-out/guide is no longer a symlink" test -L "$work/guide-sym-share/guide"
 mkdir -p "$work/guide-stale-share/guide" || exit 2
 printf 'stale\n' > "$work/guide-stale-share/guide/old.md" || exit 2
 run_ok "--stage clears stale share-out/guide files" sh "$stage" --stage \
