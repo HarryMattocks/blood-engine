@@ -237,30 +237,35 @@ priv fn cmpl_negated_names(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
     out
 }
 
-
-/// Whether `cmd` is a hidden default action or sits beneath one in a `default_child` chain.
-priv fn cmpl_default_hidden(s: cli.Spec, cmd: u64) -> bool {
-    let cur = cmd
-    while cur > 0 && s.cmds[cur].is_default {
-        if s.cmds[cur].hidden { return true }
-        let parent = s.cmds[cur].parent
-        if parent == cur { break }
-        cur = parent
+/// Owned explicit `opts.negate` tokens (with leading dashes) that `scan.blood` resolves to
+/// `s.args[ai]` on `path`, de-duplicated in declaration order.
+priv fn cmpl_explicit_negates(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for neg in s.args[ai].opts.negate {
+        if neg.len() > 0 && arg_owns_negate(s, path, ai, neg) {
+            cmpl_push(mut out, neg)
+        }
     }
-    false
+    out
 }
 
-/// Whether `a` is hidden itself or lives on a hidden default action. Visible arguments on a
-/// hidden subcommand stay usable once the user types that subcommand explicitly.
-priv fn cmpl_arg_hidden(s: cli.Spec, a: cli.Arg) -> bool {
-    a.hidden || cmpl_default_hidden(s, a.cmd)
+/// All owned negation tokens (with leading dashes) for `s.args[ai]` on `path`: generated `--no-`
+/// forms from [[cmpl_negated_names]] followed by [[cmpl_explicit_negates]], de-duplicated in order.
+priv fn cmpl_negated_tokens(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for neg in cmpl_negated_names(s, path, ai) {
+        cmpl_push(mut out, "--$neg")
+    }
+    for neg in cmpl_explicit_negates(s, path, ai) {
+        cmpl_push(mut out, neg)
+    }
+    out
 }
 
 /// Every word a shell may offer at command `cmd` (including unshadowed inherited ancestor options
-/// and its `default_child` chain): its visible short and long flags, aliases, owned generated
-/// `--no-` forms, and child command names, plus `-h`/`--help` and, at the root, `-V`/`--version`
-/// when the spec has one and no spelling in `cmd`, an ancestor, or its `default_child` chain claims
-/// it.
+/// and its `default_child` chain): its visible short and long flags, aliases, owned negation
+/// forms, and child command names, plus `-h`/`--help` and, at the root, `-V`/`--version` when the
+/// spec has one and no spelling in `cmd`, an ancestor, or its `default_child` chain claims it.
 priv fn complete_words(s: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
     let c: u64 = cmd.id.to_u64()
     let out: Vec<str> = []
@@ -268,7 +273,7 @@ priv fn complete_words(s: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
     let path = cmd_path_ids(s, c)
     for idx in cmpl_cmd_named(s, c) {
         let a = s.args[idx]
-        if cmpl_arg_hidden(s, a) { continue }
+        if arg_hidden(s, a) { continue }
         match a.form {
             .Positional => (),
             .Flag { short, long, aliases, .. }
@@ -285,8 +290,8 @@ priv fn complete_words(s: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
                         cmpl_push_seen(mut out, mut seen, tok)
                     }
                 }
-                for neg in cmpl_negated_names(s, path, idx) {
-                    cmpl_push_seen(mut out, mut seen, "--$neg")
+                for neg in cmpl_negated_tokens(s, path, idx) {
+                    cmpl_push_seen(mut out, mut seen, neg)
                 }
             },
         }
@@ -406,8 +411,9 @@ priv fn cmpl_alias_paths(s: cli.Spec, prog: str) -> Vec<(str, str)> {
 /// Indices into `s.args` of flags and options active at `cmd` (including hidden ones so Bash and
 /// Zsh still parse typed hidden items), in [[cmd_option_scopes]] order (`cmd`, strict ancestors
 /// innermost-first, then `cmd`'s `default_child` chain). Callers offering candidates skip
-/// [[cmpl_arg_hidden]], and all callers filter individual spellings via [[arg_owns_positive]],
-/// [[arg_owns_inline]], and [[cmpl_negated_names]] so shadowed names are omitted.
+/// [[arg_hidden]], and all callers filter individual spellings via [[arg_owns_positive]],
+/// [[arg_owns_inline]], and [[cmpl_negated_tokens]] (or [[cmpl_negated_names]] and
+/// [[cmpl_explicit_negates]]) so shadowed names are omitted.
 priv fn cmpl_cmd_named(s: cli.Spec, cmd: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for scope in cmd_option_scopes(s, cmd) {
