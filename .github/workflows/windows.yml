@@ -1142,7 +1142,6 @@ jobs:
     outputs:
       blood_sha256: ${{ steps.stage-bins.outputs.blood_sha256 }}
       bdev_sha256: ${{ steps.stage-bins.outputs.bdev_sha256 }}
-      bins_manifest_digest: ${{ steps.stage-bins.outputs.bins_manifest_digest }}
     env:
       BLOOD_VERSION: ${{ needs.cold-bootstrap-emit.outputs.blood_version }}
       # Pin baseline x86-64 so shipped blood.exe and bdev.exe run on CPUs without AVX2/BMI2.
@@ -1151,19 +1150,22 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Configure Git LF endings before checkout
+      - &cb-git-lf
+        name: Configure Git LF endings before checkout
         run: |
           git config --global core.autocrlf false
           git config --global core.eol lf
           git config --global core.symlinks false
 
-      - name: Checkout repository
+      - &cb-checkout
+        name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
 
-      - name: Resolve release version
+      - &cb-resolve-version
+        name: Resolve release version
         if: inputs.release_sha != '' || inputs.version != ''
         shell: bash
         env:
@@ -1178,14 +1180,16 @@ jobs:
           fi
           echo "BLOOD_VERSION=$want" >> "$GITHUB_ENV"
 
-      - name: Add Windows Defender exclusions
+      - &cb-defender
+        name: Add Windows Defender exclusions
         run: |
           foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools")) {
             New-Item -ItemType Directory -Force -Path $p | Out-Null
             try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
           }
 
-      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
+      - &cb-msvc
+        name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
         run: |
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -1207,7 +1211,8 @@ jobs:
           }
 
       # compiler-release.yml builds use no shared caches; skip actions/cache on workflow_call.
-      - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
+      - &cb-llvm-restore
+        name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
         id: restore-llvm
         if: inputs.release_sha == '' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch'
         continue-on-error: true
@@ -1216,7 +1221,8 @@ jobs:
           path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
           key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
 
-      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
+      - &cb-llvm-provision
+        name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
         env:
           RESTORE_OUTCOME: ${{ steps.restore-llvm.outcome }}
         run: |
@@ -1613,13 +1619,9 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "b3-bdev.exe") -Destination $bdevDst -Force
           $bdevSha = (Get-FileHash -LiteralPath $bdevDst -Algorithm SHA256).Hash.ToLowerInvariant()
           $bloodSha = (Get-FileHash -LiteralPath $bloodDst -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsPath = Join-Path $binsDir "SHA256SUMS.txt"
-          [System.IO.File]::WriteAllText($sumsPath, "$bdevSha  bdev.exe`n$bloodSha  blood.exe`n", [System.Text.UTF8Encoding]::new($false))
-          $manifestSha = (Get-FileHash -LiteralPath $sumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
             "blood_sha256=$bloodSha"
             "bdev_sha256=$bdevSha"
-            "bins_manifest_digest=$manifestSha"
           ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload unsigned Windows compiler binaries
@@ -1667,12 +1669,10 @@ jobs:
       AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE }}
       EXPECTED_BLOOD_SHA256: ${{ needs.cold-bootstrap-windows.outputs.blood_sha256 }}
       EXPECTED_BDEV_SHA256: ${{ needs.cold-bootstrap-windows.outputs.bdev_sha256 }}
-      EXPECTED_MANIFEST_DIGEST: ${{ needs.cold-bootstrap-windows.outputs.bins_manifest_digest }}
     outputs:
       signed: ${{ steps.finalize.outputs.signed || steps.gate.outputs.signed }}
       blood_sha256: ${{ steps.finalize.outputs.blood_sha256 }}
       bdev_sha256: ${{ steps.finalize.outputs.bdev_sha256 }}
-      bins_manifest_digest: ${{ steps.finalize.outputs.bins_manifest_digest }}
     steps:
       - id: gate
         name: Check WINDOWS_SIGNING and Azure configuration
@@ -1716,8 +1716,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           foreach ($pair in @(
             @('EXPECTED_BLOOD_SHA256', $env:EXPECTED_BLOOD_SHA256),
-            @('EXPECTED_BDEV_SHA256', $env:EXPECTED_BDEV_SHA256),
-            @('EXPECTED_MANIFEST_DIGEST', $env:EXPECTED_MANIFEST_DIGEST)
+            @('EXPECTED_BDEV_SHA256', $env:EXPECTED_BDEV_SHA256)
           )) {
             if ($pair[1] -cnotmatch '^[0-9a-f]{64}$') {
               throw "Invalid $($pair[0]): '$($pair[1])'"
@@ -1732,18 +1731,8 @@ jobs:
           }
           $names = [string[]]@($items | ForEach-Object { $_.Name })
           [Array]::Sort($names, [System.StringComparer]::Ordinal)
-          if (($names -join ',') -cne 'SHA256SUMS.txt,bdev.exe,blood.exe') {
+          if (($names -join ',') -cne 'bdev.exe,blood.exe') {
             throw "Unexpected files in win-compiler-bins: $($names -join ',')"
-          }
-          $sumsPath = Join-Path $inDir 'SHA256SUMS.txt'
-          $gotManifest = (Get-FileHash -LiteralPath $sumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($gotManifest -cne $env:EXPECTED_MANIFEST_DIGEST) {
-            throw "Unsigned SHA256SUMS.txt digest mismatch (expected $($env:EXPECTED_MANIFEST_DIGEST), got $gotManifest)."
-          }
-          $expectedSums = [System.Text.UTF8Encoding]::new($false).GetBytes("$($env:EXPECTED_BDEV_SHA256)  bdev.exe`n$($env:EXPECTED_BLOOD_SHA256)  blood.exe`n")
-          $actualSums = [System.IO.File]::ReadAllBytes($sumsPath)
-          if (-not [System.Linq.Enumerable]::SequenceEqual($expectedSums, $actualSums)) {
-            throw "Unsigned SHA256SUMS.txt contents do not match expected entries."
           }
           $signWork = Join-Path $env:RUNNER_TEMP 'sign-work'
           if (Test-Path -LiteralPath $signWork) { Remove-Item -LiteralPath $signWork -Recurse -Force }
@@ -1833,14 +1822,10 @@ jobs:
             Copy-Item -LiteralPath $src -Destination $dst
             $hashes[$name] = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
           }
-          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
-          [System.IO.File]::WriteAllText($sumsPath, "$($hashes['bdev.exe'])  bdev.exe`n$($hashes['blood.exe'])  blood.exe`n", [System.Text.UTF8Encoding]::new($false))
-          $manifestSha = (Get-FileHash -LiteralPath $sumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
             "signed=true"
             "blood_sha256=$($hashes['blood.exe'])"
             "bdev_sha256=$($hashes['bdev.exe'])"
-            "bins_manifest_digest=$manifestSha"
           ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload signed Windows compiler binaries
@@ -1881,32 +1866,9 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Configure Git LF endings before checkout
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
-          git config --global core.symlinks false
-
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.release_sha || github.sha }}
-          persist-credentials: false
-
-      - name: Resolve release version
-        if: inputs.release_sha != '' || inputs.version != ''
-        shell: bash
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          . .github/release/lib.sh
-          want=$(compiler_version .)
-          if [ "$want" != "$INPUT_VERSION" ]; then
-            echo "::error::Expected BLOOD_VERSION '$INPUT_VERSION' drifted from compiler/ir/version.blood '$want'"
-            exit 1
-          fi
-          echo "BLOOD_VERSION=$want" >> "$GITHUB_ENV"
+      - *cb-git-lf
+      - *cb-checkout
+      - *cb-resolve-version
 
       - name: Fetch previous release signatures
         shell: bash
@@ -1929,69 +1891,10 @@ jobs:
               --allow-missing
           fi
 
-      - name: Add Windows Defender exclusions
-        run: |
-          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools")) {
-            New-Item -ItemType Directory -Force -Path $p | Out-Null
-            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
-          }
-
-      - name: Locate MSVC & Windows 11 SDK (vswhere + Enter-VsDevShell amd64)
-        run: |
-          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
-          $beforePath = $env:PATH -split ';'
-          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
-          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
-          foreach ($p in ($env:PATH -split ';')) {
-            if ($p -and -not $beforeSet.Contains($p)) {
-              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            }
-          }
-          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
-            $val = [System.Environment]::GetEnvironmentVariable($v)
-            if (-not [string]::IsNullOrWhiteSpace($val)) {
-              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            }
-          }
-
-      # compiler-release.yml builds use no shared caches; skip actions/cache on workflow_call.
-      - name: Restore immutable LLVM ${{ env.LLVM_VERSION }} cache (trusted dev only)
-        id: restore-llvm
-        if: inputs.release_sha == '' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
-          key: win-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
-
-      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
-        env:
-          RESTORE_OUTCOME: ${{ steps.restore-llvm.outcome }}
-        run: |
-          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
-          if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $llvmRoot)) { Remove-Item -LiteralPath $llvmRoot -Recurse -Force }
-          $llvmBin = Join-Path $llvmRoot "bin"
-          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
-            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
-            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
-            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
-            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
-            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION) ($LASTEXITCODE)" }
-            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-            if (-not $env:LLVM_WIN64_SHA256 -or $actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
-              Remove-Item -LiteralPath $archive -Force
-              throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
-            }
-            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
-            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive ($LASTEXITCODE)" }
-            Remove-Item -LiteralPath $archive -Force
-          }
-          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - *cb-defender
+      - *cb-msvc
+      - *cb-llvm-restore
+      - *cb-llvm-provision
 
       - name: Download signed Windows compiler binaries
         if: inputs.sign == true && needs.sign-windows.outputs.signed == 'true'
@@ -2014,10 +1917,8 @@ jobs:
           SIGN_OUTPUT: ${{ needs.sign-windows.outputs.signed }}
           UNSIGNED_BLOOD_SHA256: ${{ needs.cold-bootstrap-windows.outputs.blood_sha256 }}
           UNSIGNED_BDEV_SHA256: ${{ needs.cold-bootstrap-windows.outputs.bdev_sha256 }}
-          UNSIGNED_MANIFEST_DIGEST: ${{ needs.cold-bootstrap-windows.outputs.bins_manifest_digest }}
           SIGNED_BLOOD_SHA256: ${{ needs.sign-windows.outputs.blood_sha256 }}
           SIGNED_BDEV_SHA256: ${{ needs.sign-windows.outputs.bdev_sha256 }}
-          SIGNED_MANIFEST_DIGEST: ${{ needs.sign-windows.outputs.bins_manifest_digest }}
         run: |
           $ErrorActionPreference = 'Stop'
           $useSigned = $false
@@ -2032,8 +1933,7 @@ jobs:
           }
           $wantBlood = if ($useSigned) { $env:SIGNED_BLOOD_SHA256 } else { $env:UNSIGNED_BLOOD_SHA256 }
           $wantBdev = if ($useSigned) { $env:SIGNED_BDEV_SHA256 } else { $env:UNSIGNED_BDEV_SHA256 }
-          $wantManifest = if ($useSigned) { $env:SIGNED_MANIFEST_DIGEST } else { $env:UNSIGNED_MANIFEST_DIGEST }
-          foreach ($d in @($wantBlood, $wantBdev, $wantManifest)) {
+          foreach ($d in @($wantBlood, $wantBdev)) {
             if ($d -cnotmatch '^[0-9a-f]{64}$') { throw "Invalid expected SHA-256 digest: '$d'" }
           }
           $binsDir = Join-Path $env:RUNNER_TEMP 'win-bins'
@@ -2045,17 +1945,8 @@ jobs:
           }
           $names = [string[]]@($items | ForEach-Object { $_.Name })
           [Array]::Sort($names, [System.StringComparer]::Ordinal)
-          if (($names -join ',') -cne 'SHA256SUMS.txt,bdev.exe,blood.exe') {
+          if (($names -join ',') -cne 'bdev.exe,blood.exe') {
             throw "Unexpected files in win-bins: $($names -join ',')"
-          }
-          $sumsPath = Join-Path $binsDir 'SHA256SUMS.txt'
-          $gotManifest = (Get-FileHash -LiteralPath $sumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($gotManifest -cne $wantManifest) {
-            throw "SHA256SUMS.txt digest mismatch (expected $wantManifest, got $gotManifest)."
-          }
-          $expectedSums = [System.Text.UTF8Encoding]::new($false).GetBytes("$wantBdev  bdev.exe`n$wantBlood  blood.exe`n")
-          if (-not [System.Linq.Enumerable]::SequenceEqual($expectedSums, [System.IO.File]::ReadAllBytes($sumsPath))) {
-            throw "SHA256SUMS.txt contents do not match expected entries."
           }
           foreach ($pair in @(@('bdev.exe', $wantBdev, 'b3-bdev.exe'), @('blood.exe', $wantBlood, 'b3-blood.exe'))) {
             $src = Join-Path $binsDir $pair[0]
@@ -2083,6 +1974,8 @@ jobs:
       - name: Seal std-store with the shipping blood.exe
         env:
           BLOOD_STD_STORE: "0"
+          BLOOD_OBJ_CACHE: "0"
+          NO_COLOR: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           $b3 = Join-Path $env:RUNNER_TEMP "b3-blood.exe"
@@ -2152,6 +2045,11 @@ jobs:
             -SkipDoctor
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed ($LASTEXITCODE)" }
           $blood = Join-Path $installRoot "bin\blood.exe"
+          foreach ($pair in @(@('blood.exe', 'b3-blood.exe'), @('bdev.exe', 'b3-bdev.exe'))) {
+            $got = (Get-FileHash -LiteralPath (Join-Path $installRoot "bin\$($pair[0])") -Algorithm SHA256).Hash
+            $want = (Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEMP $pair[1]) -Algorithm SHA256).Hash
+            if ($got -ne $want) { throw "Installed bin\$($pair[0]) digest mismatch against verified input" }
+          }
           $shareBlood = Join-Path $installRoot "share\blood"
           $slot = ([System.IO.File]::ReadAllText((Join-Path $shareBlood "std-store.current"))).Trim()
           if (-not (Test-Path -LiteralPath (Join-Path $shareBlood "$slot\sysroot.k2") -PathType Leaf)) {
@@ -2212,6 +2110,8 @@ jobs:
   cold-bootstrap-gate:
     name: Verify the Windows compiler archive
     needs: [cold-bootstrap-emit, cold-bootstrap-package]
+    # Explicit status check so a skipped sign-windows ancestor does not transitively skip this gate.
+    if: ${{ !cancelled() && needs.cold-bootstrap-emit.result == 'success' && needs.cold-bootstrap-package.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
