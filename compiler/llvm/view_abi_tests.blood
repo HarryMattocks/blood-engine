@@ -411,7 +411,7 @@ test "ByPlace thin view to plain Struct/u64 and view str to plain str emit deref
     assert ir.contains("%varg_")
     assert ir.contains("= load i64, ptr %vderef_")
     assert ir.contains("insertvalue { ptr, i64, i64 } %svs1_")
-    assert ir.contains("(ptr %arg_0)") && !ir.contains("%r_3 = select i1 true")
+    assert ta_occurrences(ir, "(ptr %arg_0)") == 2 && !ir.contains("%r_3 = select i1 true")
 }
 
 test "view Vec<u64> parameter works end-to-end for len, indexing, get, forwarding, local view, and rvalue" {
