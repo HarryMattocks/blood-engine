@@ -112,15 +112,6 @@ priv enum BoxDirection {
     Vertical
 }
 
-/// Arm weights along one axis (`neg`, `pos`) and its two perpendicular sides (`0..=3`).
-@derive(Copy)
-priv struct BoxArms {
-    priv neg: u8
-    priv pos: u8
-    priv perp_low: u8
-    priv perp_high: u8
-}
-
 /// Whole-pixel stroke tracks along one cell axis of length `extent` for light thickness `unit`.
 @derive(Copy)
 priv struct BoxAxis {
@@ -149,32 +140,19 @@ priv fn BoxAxis.new(extent: f32, unit: f32) -> BoxAxis {
     BoxAxis { extent, unit, light, heavy, rail_low, rail_high, mid }
 }
 
-priv fn BoxAxis.low_edge(axis: BoxAxis, weight: u8) -> f32 {
-    if weight == 3 { axis.rail_low } else if weight == 2 { axis.heavy } else { axis.light }
+priv fn BoxAxis.edges(axis: BoxAxis, weight: u8) -> (f32, f32) {
+    if weight == 3 { return (axis.rail_low, axis.rail_high + axis.unit) }
+    if weight == 2 { return (axis.heavy, axis.heavy + axis.unit * 2.0) }
+    (axis.light, axis.light + axis.unit)
 }
 
-priv fn BoxAxis.high_edge(axis: BoxAxis, weight: u8) -> f32 {
-    if weight == 3 {
-        axis.rail_high + axis.unit
-    } else if weight == 2 {
-        axis.heavy + axis.unit * 2.0
-    } else {
-        axis.light + axis.unit
-    }
-}
-
-priv fn BoxAxis.join_low(axis: BoxAxis, first: u8, second: u8) -> f32 {
-    if first == 0 && second == 0 { return axis.mid }
-    if first == 0 { return axis.low_edge(second) }
-    if second == 0 { return axis.low_edge(first) }
-    std.f32.min(axis.low_edge(first), axis.low_edge(second))
-}
-
-priv fn BoxAxis.join_high(axis: BoxAxis, first: u8, second: u8) -> f32 {
-    if first == 0 && second == 0 { return axis.mid }
-    if first == 0 { return axis.high_edge(second) }
-    if second == 0 { return axis.high_edge(first) }
-    std.f32.max(axis.high_edge(first), axis.high_edge(second))
+priv fn BoxAxis.join_bounds(axis: BoxAxis, first: u8, second: u8) -> (f32, f32) {
+    if first == 0 && second == 0 { return (axis.mid, axis.mid) }
+    if first == 0 { return axis.edges(second) }
+    if second == 0 { return axis.edges(first) }
+    let (low0, high0) = axis.edges(first)
+    let (low1, high1) = axis.edges(second)
+    (std.f32.min(low0, low1), std.f32.max(high0, high1))
 }
 
 priv fn BoxAxis.solid_track(axis: BoxAxis, weight: u8) -> (f32, f32) {
@@ -182,89 +160,47 @@ priv fn BoxAxis.solid_track(axis: BoxAxis, weight: u8) -> (f32, f32) {
 }
 
 priv fn BoxDirection.push_span(
-    direction: BoxDirection,
-    mut out: ArtList,
-    span: (f32, f32),
-    limit: f32,
-    track: (f32, f32),
+    dir: BoxDirection, mut out: ArtList, span: (f32, f32), limit: f32, track: (f32, f32),
 ) {
     let (start, raw_end) = span
     let end = std.f32.min(raw_end, limit)
     if end <= start { return }
-    let (cross_start, thickness) = track
+    let (cross, thickness) = track
     let length = end - start
-    match direction {
-        .Horizontal => ca_push_rect(mut out, start, cross_start, length, thickness, 1.0),
-        .Vertical => ca_push_rect(mut out, cross_start, start, thickness, length, 1.0),
+    match dir {
+        .Horizontal => ca_push_rect(mut out, start, cross, length, thickness, 1.0),
+        .Vertical => ca_push_rect(mut out, cross, start, thickness, length, 1.0),
     }
 }
 
+/// Emits solid and double arms along `along` for `(neg, pos, perp_low, perp_high)` weights.
 priv fn BoxAxis.emit(
-    along: BoxAxis,
-    cross: BoxAxis,
-    direction: BoxDirection,
-    arms: BoxArms,
-    mut out: ArtList,
+    along: BoxAxis, cross: BoxAxis, dir: BoxDirection, arms: (u8, u8, u8, u8), mut out: ArtList,
 ) {
-    let neg = arms.neg
-    let pos = arms.pos
+    let (neg, pos, perp_low, perp_high) = arms
     let limit = along.extent
+    let inner = (along.rail_low + along.unit, along.rail_high)
+    let (join_low, join_high) = along.join_bounds(perp_low, perp_high)
+    let join = (join_high, join_low)
     let neg_solid = neg == 1 || neg == 2
     let pos_solid = pos == 1 || pos == 2
     if neg_solid && neg == pos {
-        direction.push_span(mut out, (0.0, limit), limit, cross.solid_track(neg))
+        dir.push_span(mut out, (0.0, limit), limit, cross.solid_track(neg))
     } else {
-        let perp_double = arms.perp_low == 3 && arms.perp_high == 3
-        if neg_solid {
-            let end = if perp_double {
-                along.rail_low + along.unit
-            } else {
-                along.join_high(arms.perp_low, arms.perp_high)
-            }
-            direction.push_span(mut out, (0.0, end), limit, cross.solid_track(neg))
-        }
-        if pos_solid {
-            let start = if perp_double {
-                along.rail_high
-            } else {
-                along.join_low(arms.perp_low, arms.perp_high)
-            }
-            direction.push_span(mut out, (start, limit), limit, cross.solid_track(pos))
-        }
+        let (end, start) = if perp_low == 3 && perp_high == 3 { inner } else { join }
+        if neg_solid { dir.push_span(mut out, (0.0, end), limit, cross.solid_track(neg)) }
+        if pos_solid { dir.push_span(mut out, (start, limit), limit, cross.solid_track(pos)) }
     }
     if neg != 3 && pos != 3 { return }
-    let rails = [
-        (cross.rail_low, arms.perp_low, arms.perp_high),
-        (cross.rail_high, arms.perp_high, arms.perp_low),
-    ]
-    let inner_low_end = along.rail_low + along.unit
-    for (rail_pos, adjacent, opposite) in rails {
+    for (rail_pos, adjacent) in [(cross.rail_low, perp_low), (cross.rail_high, perp_high)] {
         let track = (rail_pos, along.unit)
-        if neg == 3 && pos == 3 {
-            if adjacent == 3 {
-                direction.push_span(mut out, (0.0, inner_low_end), limit, track)
-                direction.push_span(mut out, (along.rail_high, limit), limit, track)
-            } else {
-                direction.push_span(mut out, (0.0, limit), limit, track)
-            }
-        } else {
-            if neg == 3 {
-                let end = if adjacent == 3 {
-                    inner_low_end
-                } else {
-                    along.join_high(adjacent, opposite)
-                }
-                direction.push_span(mut out, (0.0, end), limit, track)
-            }
-            if pos == 3 {
-                let start = if adjacent == 3 {
-                    along.rail_high
-                } else {
-                    along.join_low(adjacent, opposite)
-                }
-                direction.push_span(mut out, (start, limit), limit, track)
-            }
+        if neg == 3 && pos == 3 && adjacent != 3 {
+            dir.push_span(mut out, (0.0, limit), limit, track)
+            continue
         }
+        let (end, start) = if adjacent == 3 { inner } else { join }
+        if neg == 3 { dir.push_span(mut out, (0.0, end), limit, track) }
+        if pos == 3 { dir.push_span(mut out, (start, limit), limit, track) }
     }
 }
 
@@ -292,10 +228,8 @@ priv const ca_box_arms_table: [u8; 128] = [
 priv fn ca_box_arms(mut out: ArtList, up: u8, rt: u8, dn: u8, lf: u8, cw: f32, ch: f32, t: f32) {
     let x_axis = BoxAxis.new(cw, t)
     let y_axis = BoxAxis.new(ch, t)
-    let horiz = BoxArms { neg: lf, pos: rt, perp_low: up, perp_high: dn }
-    let vert = BoxArms { neg: up, pos: dn, perp_low: lf, perp_high: rt }
-    x_axis.emit(y_axis, .Horizontal, horiz, mut out)
-    y_axis.emit(x_axis, .Vertical, vert, mut out)
+    x_axis.emit(y_axis, .Horizontal, (lf, rt, up, dn), mut out)
+    y_axis.emit(x_axis, .Vertical, (up, dn, lf, rt), mut out)
 }
 
 priv fn ca_dash_h(mut out: ArtList, count: u8, weight: u8, cw: f32, ch: f32, t: f32) {
