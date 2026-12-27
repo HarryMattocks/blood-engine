@@ -25,30 +25,132 @@ priv struct GlueInternIndex {
     priv rows: TableIndex = TableIndex.new()
 }
 
-pub fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    intern_glue_indexed(mut fe.glue, mut fe.glue_index, m, mut memo, ty)
+/// Bitmask of per-type ownership glue operations referenced by a unit.
+@derive(Copy, Eq)
+priv struct GlueMask {
+    priv bits: u8 = 0u8,
 }
 
-priv fn intern_glue_indexed(mut ids: Vec<u32>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    let n = ids.len()
-    if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
-        let id = idx.rows.intern<u32>(mut ids, ty)
-        if id < n { return id }
+priv const GLUE_NONE: GlueMask = GlueMask { bits: 0u8 }
+priv const GLUE_RETAIN: GlueMask = GlueMask { bits: 1u8 }
+priv const GLUE_DROP: GlueMask = GlueMask { bits: 2u8 }
+priv const GLUE_BUF_COW: GlueMask = GlueMask { bits: 4u8 }
+priv const GLUE_REHOME: GlueMask = GlueMask { bits: 8u8 }
+priv const GLUE_ALL: GlueMask = GlueMask { bits: 15u8 }
+
+priv fn glue_empty(mask: GlueMask) -> bool { mask.bits == 0u8 }
+priv fn glue_has(mask: GlueMask, op: GlueMask) -> bool { (mask.bits & op.bits) != 0u8 }
+priv fn glue_or(mask: GlueMask, other: GlueMask) -> GlueMask { GlueMask { bits: mask.bits | other.bits } }
+priv fn glue_and(mask: GlueMask, other: GlueMask) -> GlueMask { GlueMask { bits: mask.bits & other.bits } }
+priv fn glue_diff(mask: GlueMask, other: GlueMask) -> GlueMask { GlueMask { bits: mask.bits & ~other.bits } }
+
+/// Shard-cache key for one single-bit type glue operation on `tag`.
+priv fn glue_op_shard_key(op: GlueMask, tag: str) -> str {
+    let pfx = if op == GLUE_RETAIN {
+        "tr:"
+    } else if op == GLUE_DROP {
+        "td:"
+    } else if op == GLUE_BUF_COW {
+        "tc:"
     } else {
-        for i in 0..n { if ids[i] == ty { return i } }
-        ids.push(ty)
+        "th:"
+    }
+    "${pfx}${tag}"
+}
+
+priv fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32, want: GlueMask) -> u64 {
+    intern_glue_indexed(mut fe.glue, mut fe.glue_ops, mut fe.glue_index, m, mut memo, ty, want)
+}
+
+/// Child glue operations demanded when `ty` newly requires `added`, matching the callee edges of
+/// `write_type_glue_in` and `write_cell_disposers_in`.
+priv fn glue_child_ops(m: BirModule, mut memo: AbiMemo, ty: u32, added: GlueMask) -> GlueMask {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf => {
+            let r = if glue_has(added, GLUE_RETAIN) || glue_has(added, GLUE_BUF_COW) { GLUE_RETAIN } else { GLUE_NONE }
+            let d = if glue_has(added, GLUE_DROP) { GLUE_DROP } else { GLUE_NONE }
+            glue_or(r, d)
+        }
+        BirTypeNode.RuntimeCell { kind, .. } => {
+            // Retain bumps only the refcount (or traps for SlabArena); only drop visits elem.
+            if !(kind is RuntimeCellKind.SlabArena) && glue_has(added, GLUE_DROP) { GLUE_DROP } else { GLUE_NONE }
+        }
+        BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct | BirTypeNode.Enum => {
+            let rd = glue_and(added, glue_or(GLUE_RETAIN, GLUE_DROP))
+            if glue_has(added, GLUE_REHOME) && holds_inline_str(m, ty, mut memo) { glue_or(rd, GLUE_REHOME) } else { rd }
+        }
+        _ => GLUE_NONE
+    }
+}
+
+priv fn intern_glue_child(mut ids: Vec<u32>, mut ops: Vec<GlueMask>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, kid: u32, child_ops: GlueMask) {
+    let own_ops = glue_and(child_ops, glue_or(GLUE_RETAIN, GLUE_DROP))
+    let kops = if !glue_empty(own_ops) && owns_buf(m, kid, mut memo) { own_ops } else { GLUE_NONE }
+    if glue_has(child_ops, GLUE_REHOME) && holds_inline_str(m, kid, mut memo) { kops = glue_or(kops, GLUE_REHOME) }
+    if !glue_empty(kops) {
+        let _ = intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, kid, kops)
+    }
+}
+
+/// Interns `ty` in `ids` and widens `ops[id]` by `want`, propagating only newly added bits to
+/// children so recursive types terminate (at most 4 expansions per type). External pushes or
+/// shrinks on `ids` resync `ops` conservatively with `GLUE_ALL`.
+priv fn intern_glue_indexed(mut ids: Vec<u32>, mut ops: Vec<GlueMask>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32, want: GlueMask) -> u64 {
+    let n = ids.len()
+    if ops.len() > n {
+        ops.truncate(n)
+    } else if ops.len() < n {
+        ops.reserve(n - ops.len())
+        while ops.len() < n { ops.push(GLUE_ALL) }
+    }
+    let id: u64 = if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
+        idx.rows.intern<u32>(mut ids, ty)
+    } else {
+        let found = for i in 0..n { if ids[i] == ty { break i } } else { n }
+        if found == n { ids.push(ty) }
+        found
+    }
+    let added = if id == n {
+        ops.push(want)
+        want
+    } else {
+        let prev = ops[id]
+        let delta = glue_diff(want, prev)
+        if glue_empty(delta) { return id }
+        ops[id] = glue_or(prev, want)
+        delta
+    }
+    if glue_empty(added) { return id }
+    let child_ops = glue_child_ops(m, mut memo, ty, added)
+    if glue_empty(child_ops) { return id }
+    if m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
+        if memo_enum_row(memo, def) is Option.Some(at) {
+            let e = m.enums[at.to_u64()]
+            for vi in 0..e.variants.len() {
+                // Rehome never walks into recursive heap-cell variants.
+                let v_ops = if glue_has(child_ops, GLUE_REHOME) && is_cell(e, m, vi.to_u32()) {
+                    glue_diff(child_ops, GLUE_REHOME)
+                } else {
+                    child_ops
+                }
+                if glue_empty(v_ops) { continue }
+                for f in e.variants[vi].fields {
+                    intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, f.ty, v_ops)
+                }
+            }
+        }
+        return id
     }
     let kids = owned_children_memo(m, memo, ty)
     for j in 0..kids.len() {
-        let kid = kids[j]
-        if owns_buf(m, kid, mut memo) { let _ = intern_glue_indexed(mut ids, mut idx, m, mut memo, kid) }
+        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, kids[j], child_ops)
     }
-    n
+    id
 }
 
 pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if owns_buf(m, ty, mut memo.abi) {
-        let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+        let id = glue_id(mut fe, c, m, mut memo.abi, ty, GLUE_RETAIN)
         let tag = memo_glue_tag(m, memo, id, ty)?
         let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Retain)
         if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Retain) {
@@ -59,7 +161,7 @@ pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
 
 /// Points the borrowed copy at `dst` back at the `str` bytes of its lender at `src` ([[rehome_borrowed_strs]]).
 pub fn glue_rehome(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, dst: str, src: str) fails { BodyGap } {
-    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, GLUE_REHOME)
     let tag = memo_glue_tag(m, memo, id, ty)?
     inst_ir3(mut out, fe, "  call void @__blood_rehome_~0(ptr nonnull ~1, ptr nonnull ~2)", tag, dst, src)
 }
@@ -339,7 +441,7 @@ priv fn emit_flat_buf_drop_if_eligible(mut out: str, mut fe: FnEmitter, m: BirMo
 
 priv fn emit_drop_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if emit_flat_buf_drop_if_eligible(mut out, mut fe, m, mut memo, ty, ptr)? { return }
-    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, GLUE_DROP)
     let tag = memo_glue_tag(m, memo, id, ty)?
     let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Drop)
     if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Drop) {

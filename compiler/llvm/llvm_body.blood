@@ -677,6 +677,8 @@ pub struct Emit {
     md: ModuleMetadata
     traps: TrapSiteTable
     glue: Vec<u32>
+    /// Parallel to `glue`: per-type `GlueMask` of ownership operations referenced in this unit.
+    priv glue_ops: Vec<GlueMask> = Vec.new()
     flags: HeadFlags
     bounds: BoundsPolicy
 }
@@ -685,6 +687,11 @@ pub struct Emit {
 /// appends to ids no other owner shares, so its every push stays in place (b3891).
 pub fn take_glue(mut e: Emit) -> Vec<u32> {
     std.mem.replace<Vec<u32>>(mut e.glue, Vec.new<u32>())
+}
+
+/// Take the unit's per-type glue operation masks alongside [[take_glue]].
+priv fn take_glue_ops(mut e: Emit) -> Vec<GlueMask> {
+    std.mem.replace<Vec<GlueMask>>(mut e.glue_ops, Vec.new<GlueMask>())
 }
 
 pub struct FnFlow {
