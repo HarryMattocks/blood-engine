@@ -82,6 +82,19 @@ impl StreamHandler for EdgeStreamUpgrade {
     fn on_upgrade_detach(mut h: Self, move detached: DetachedConn) { let _ = DetachedConn.into_raw(move detached) }
 }
 
+/// Hands the connection over without answering, as a reverse proxy does.
+@derive(Copy)
+priv struct EdgeHandOver {}
+
+impl StreamHandler for EdgeHandOver {
+    fn check_head(mut h: Self, head: RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, id: ConnId, req: WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> StreamAction {
+        StreamAction.UpgradeDetach
+    }
+    fn on_stream_close(mut h: Self, id: ConnId, reason: StreamCloseReason) {}
+    fn on_upgrade_detach(mut h: Self, move detached: DetachedConn) { let _ = DetachedConn.into_raw(move detached) }
+}
+
 @derive(Copy)
 priv struct EdgeGate101 {
     allow: bool,
@@ -293,6 +306,27 @@ test "explicit raw 101 switches phase while ordinary received_with rejects 101 a
     c2.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
     received_with(mut c2, mut h2, cfg, edge_now(1))
     assert !c2.is_upgraded() && c2.phase() is Phase.Writing { .. }
+}
+
+test "an unanswered upgrade detaches with its request unread, and nothing else can" {
+    let cfg = Config {}
+    let c = Conn.open(cfg, 0)
+    let h = EdgeHandOver {}
+    let req = "GET /cable HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nEARLY"
+    c.rx.push_str(req)
+    assert received_stream_mode(mut c, mut h, ConnId { slot: 0, gen: 1 }, cfg, edge_now(1), false) is DriveResult.UpgradeDetach
+    assert c.is_upgraded() && c.tx.len() == 0
+    assert c.take_upgraded_buffered().view_of().eq(req)
+    // An ordinary request has no protocol to switch to: it closes unanswered.
+    let plain = Conn.open(cfg, 0)
+    plain.rx.push_str("GET /cable HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert received_stream_mode(mut plain, mut h, ConnId { slot: 0, gen: 1 }, cfg, edge_now(1), false) is DriveResult.None
+    assert !plain.is_upgraded() && plain.tx.len() == 0 && plain.phase() == Phase.Closed
+    // So does one the server has already decided to close.
+    let draining = Conn.open(cfg, 0)
+    draining.rx.push_str(req)
+    assert received_stream_mode(mut draining, mut h, ConnId { slot: 0, gen: 1 }, cfg, edge_now(1), true) is DriveResult.None
+    assert !draining.is_upgraded() && draining.phase() == Phase.Closed
 }
 
 test "explicit streaming body pulls non-chunked chunks and completes back to reading" {
