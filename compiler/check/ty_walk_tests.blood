@@ -315,18 +315,22 @@ test "checker blocker_walk caches closed non-generic rows and skips zero-arg imp
     let s_twrap = fx_sig([.Unit, .Tuple { items: [t0, t0] }, .Named { slot: sp(0), args: [] }, .Named { slot: sp(1), args: [] }],
         .Struct { origin: orig(21), ownership: .Affine, fields: tw_fields })
 
-    let n = 22u64
+    // 22: CX { a: CA, b: CB } (reads open bc.cleared[CB] after CA finishes inside CX).
+    let s_cx = fx_sig([.Named { slot: sp(0), args: [] }, .Named { slot: sp(1), args: [] }],
+        .Struct { origin: orig(22), ownership: .Affine, fields: [fld("a", t0), fld("b", t1)] })
+
+    let n = 23u64
     let sigs = blood.Sigs {
         slot: [i.to_u32() for i in 0..n],
         defs: [fx_hash(100 + i) for i in 0..n],
         sigs: [s_lin, s_aff, s_bada, s_badb, s_sh, s_ca, s_cb, s_e, s_box, s_mid, s_outer, s_fwd, s_arity, s_vare, s_hvar,
-            s_box2, mk_pair_wrap(16), mk_pair_wrap(17), s_ta, mk_pair_wrap(19), mk_pair_wrap(20), s_twrap],
+            s_box2, mk_pair_wrap(16), mk_pair_wrap(17), s_ta, mk_pair_wrap(19), mk_pair_wrap(20), s_twrap, s_cx],
         edges: [
             [], [], [.Some(3), .Some(0)], [.Some(2)], [],
             [.Some(6), .Some(4)], [.Some(5)], [.Some(6)], [],
             [.Some(1), .Some(8)], [.Some(9), .Some(1)], [], [.Some(8)], [.Some(1)], [.Some(13)],
             [], [.Some(18), .Some(8)], [.Some(18), .Some(15)], [.Some(16), .Some(17), .Some(0)],
-            [.Some(4), .Some(8)], [.Some(4), .Some(15)], [.Some(19), .Some(20)],
+            [.Some(4), .Some(8)], [.Some(4), .Some(15)], [.Some(19), .Some(20)], [.Some(5), .Some(6)],
         ],
     }
     sigs.shells = Vec.filled(n, Option<blood.ShellValue>.None)
@@ -405,4 +409,42 @@ test "checker blocker_walk caches closed non-generic rows and skips zero-arg imp
     assert call_type_blocker(env, mut s, tys[21], .Discardable, at)? is .None
     assert blocker_cache_get(s, 21, .Discardable) == 13
     assert blocker_cache_get(s, 22, .Discardable) == 14
+
+    // 7. Reading open bc.cleared[CB] inside CX must not persist a truncated height for CX.
+    let sx = fx_state(env)
+    let cx_ty = ty(mut sx, .Named { slot: sp(22), args: [] }, at)?
+    assert call_type_blocker(env, mut sx, cx_ty, .Discardable, at)? is .None
+    assert blocker_cache_get(sx, 6, .Discardable) == 12 && blocker_cache_get(sx, 23, .Discardable) == 0
+
+    // 8. Cold-walk parity at BLOCKER_MAX_DEPTH: A { c: C } clears C locally so 128 wrappers ending
+    //    in C pass on a cold shared walk; a warm repeat skips A's body and must retry cold.
+    let dn = BLOCKER_MAX_DEPTH + 2
+    let dsigs: Vec<blood.Sig> = [
+        fx_sig([], .Struct { origin: orig(200), ownership: .Affine, fields: [] }),
+        fx_sig([.Named { slot: sp(0), args: [] }], .Struct { origin: orig(201), ownership: .Affine, fields: [fld("c", t0)] }),
+    ]
+    let dedges: Vec<Vec<Option<u32>>> = [[], [.Some(0)]]
+    for k in 0..BLOCKER_MAX_DEPTH {
+        dsigs.push(fx_sig([.Named { slot: sp(0), args: [] }], .Struct { origin: orig(202 + k), ownership: .Affine, fields: [fld("x", t0)] }))
+        dedges.push([.Some(if k == 0 { 0u32 } else { (k + 1).to_u32() })])
+    }
+    let denv = Env {
+        d: fx_def([], [], []),
+        sigs: blood.Sigs { slot: [i.to_u32() for i in 0..dn], defs: [fx_hash(300 + i) for i in 0..dn], sigs: dsigs, edges: dedges },
+        own: fx_sig([], .Test { params: [] }),
+    }
+    let ds = fx_state(denv)
+    let a_ty = ty(mut ds, .Named { slot: sp(1), args: [] }, at)?
+    let b0_ty = ty(mut ds, .Named { slot: sp((dn - 1).to_u16()), args: [] }, at)?
+    let pair_ty = ty(mut ds, .Tuple { items: [a_ty, b0_ty] }, at)?
+    let d_before = ds.b.g.types.nodes.len()
+    let empty = blood.SlotPath { slots: [] }
+    call_args_meet_indexed(denv, mut ds, [], [a_ty, b0_ty], false, .CopiedArgument, empty, at)?
+    assert blocker_cache_get(ds, 2, .CopiedArgument) == 2
+    call_args_meet_indexed(denv, mut ds, [], [a_ty, b0_ty], false, .CopiedArgument, empty, at)?
+    assert call_type_blocker(denv, mut ds, pair_ty, .CopiedArgument, at)? is .None
+    assert try { let _ = call_type_blocker(denv, mut ds, b0_ty, .CopiedArgument, at)?; false } catch {
+        blood.Unsupported { feature, .. } => feature is .Ownership
+    }
+    assert ds.b.g.types.nodes.len() == d_before
 }

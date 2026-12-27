@@ -67,6 +67,13 @@ pub fn call_type_ok(env: Env, mut s: State, t: blood.TyId, rule: CallTypeRule, a
 priv struct BlockerFrame { path: blood.SlotPath, row: Option<u32>, args: Vec<blood.TyId>, id: u32 = 0 }
 
 priv const BLOCKER_MAX_DEPTH: u64 = 128
+priv const BLOCKER_GENERIC_KEY_BIT: u64 = 1u64 << 63
+
+@derive(Copy)
+priv enum BlockerCache { Ready, Hit, Bypass }
+
+@inline
+priv fn blocker_key_is_row(key: u64) -> bool { (key & BLOCKER_GENERIC_KEY_BIT) == 0u64 }
 
 @inline
 priv fn call_rule_shift(rule: CallTypeRule) -> u64 {
@@ -95,7 +102,9 @@ priv fn blocker_cache_put(mut s: State, key: u64, rule: CallTypeRule, height: u6
 
 @inline
 priv fn blocker_pack_memo(min_fid: u32, height: u64) -> u64 {
-    let h = if height > BLOCKER_MAX_DEPTH { 255u64 } else { height }
+    // Open entries omit an active ancestor's remaining depth; clamp to 255 so no reader persists
+    // a truncated height into `State.blocker_cleared`.
+    let h = if min_fid != std.u32.MAX || height > BLOCKER_MAX_DEPTH { 255u64 } else { height }
     (min_fid.to_u64() << 8) | h
 }
 
@@ -112,10 +121,10 @@ priv fn blocker_replay_memo(mut bc: BlockerContext, packed: u64) {
 /// already found clean (modulo active ancestors for non-bitwise coinductive rules; any `Some`
 /// blocker aborts the outer walk and drops `BlockerContext`, and bitwise rules return
 /// `Some(Owner)` on cycles). Both store `(min_fid << 8) | height` (`u32.MAX` when closed, else the
-/// earliest frame id an open cycle/entry depended on; `255` if height > 128).
+/// earliest frame id an open cycle/entry depended on; `255` if open or height > 128).
 /// Only closed non-generic rows (`cur_min_fid >= fid`, `height <= 128`) persist to `State`.
 /// `shapes` numbers each structural shape in the body's table; `shape_of` remembers it by id.
-priv struct BlockerContext { priv rule: CallTypeRule, priv at: blood.Site, priv frames: Vec<BlockerFrame> = [], priv active: Vec<u64> = [], priv cleared: Map<u64, u64> = Map.new(), priv shapes: Map<Vec<u8>, u64> = Map.new(), priv shape_of: Map<u64, u64> = Map.new(), priv next_frame_id: u32 = 1, priv cur_min_fid: u32 = std.u32.MAX, priv cur_high: u64 = 0, priv tuple_steps: u64 = 0, priv cleared_tuples: Map<u64, u64> = Map.new() }
+priv struct BlockerContext { priv rule: CallTypeRule, priv at: blood.Site, priv frames: Vec<BlockerFrame> = [], priv active: Vec<u64> = [], priv cleared: Map<u64, u64> = Map.new(), priv shapes: Map<Vec<u8>, u64> = Map.new(), priv shape_of: Map<u64, u64> = Map.new(), priv next_frame_id: u32 = 1, priv cur_min_fid: u32 = std.u32.MAX, priv cur_high: u64 = 0, priv tuple_steps: u64 = 0, priv cleared_tuples: Map<u64, u64> = Map.new(), priv cache: BlockerCache = .Ready }
 
 /// Type `t`'s structural number in this walk: equal for two types that differ only in the slot
 /// paths their nominals were imported by.
@@ -222,7 +231,7 @@ priv fn nominal_row_key(row: Option<u64>) -> u64 { match row { .None => 0u64, .S
 priv fn nominal_walk_key(env: Env, s: State, mut bc: BlockerContext, t: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>) -> (u64, Option<u64>) fails { blood.Unsupported } {
     let row: Option<u64> = if is_self_slot(slot) { .None } else { .Some(row_of(env, slot, bc.at)?) }
     let key: u64 = if args.len() != 0 {
-        (1u64 << 63) | blocker_shape(env, s, mut bc, t)?
+        BLOCKER_GENERIC_KEY_BIT | blocker_shape(env, s, mut bc, t)?
     } else {
         nominal_row_key(row)
     }
@@ -232,11 +241,12 @@ priv fn nominal_walk_key(env: Env, s: State, mut bc: BlockerContext, t: blood.Ty
 /// Probe `State`'s closed-row cache, this walk's `cleared` map, and `active` before entering.
 /// Returns `.None` on a miss, or `.Some(answer)` on a cache or cycle hit.
 @inline
-priv fn blocker_nominal_probe(s: State, mut bc: BlockerContext, key: u64, non_generic: bool) -> Option<Option<CopyBlocker>> {
+priv fn blocker_nominal_probe(s: State, mut bc: BlockerContext, key: u64) -> Option<Option<CopyBlocker>> {
     let d = bc.active.len()
-    if non_generic {
+    if !(bc.cache is .Bypass) && blocker_key_is_row(key) {
         let h = blocker_cache_get(s, key, bc.rule)
         if h != 0 && d + h <= BLOCKER_MAX_DEPTH {
+            bc.cache = .Hit
             if d + h > bc.cur_high { bc.cur_high = d + h }
             return .Some(.None)
         }
@@ -263,7 +273,6 @@ priv fn blocker_nominal_enter(env: Env, mut s: State, mut bc: BlockerContext, t:
     if d >= BLOCKER_MAX_DEPTH { fail gap(bc.at, blood.Feature.Ownership) }
     let row: Option<u32> = match resolved_row { .Some(r) => .Some(r.to_u32()), .None => .None }
     let generics = match row { Option.Some(r) => { let sig = env.sigs.sig_view(r.to_u64()); sig.generics.len() }, Option.None => env.own.generics.len() }
-    let non_generic = args.len() == 0
     if args.len() != generics { fail gap(bc.at, blood.Feature.Generics) }
     for arg in args { below(t, arg, bc.at)?; () }
     bc.active.push(key)
@@ -286,7 +295,7 @@ priv fn blocker_nominal_enter(env: Env, mut s: State, mut bc: BlockerContext, t:
         let self_contained = fid != std.u32.MAX && child_min >= fid
         let store_min = if fid == std.u32.MAX { 0u32 } else if self_contained { std.u32.MAX } else { child_min }
         bc.cleared.insert(key, blocker_pack_memo(store_min, h))
-        if non_generic && self_contained && h <= BLOCKER_MAX_DEPTH {
+        if blocker_key_is_row(key) && self_contained && h <= BLOCKER_MAX_DEPTH {
             blocker_cache_put(mut s, key, bc.rule, h)
         }
         bc.cur_min_fid = if store_min < prev_min { store_min } else { prev_min }
@@ -299,7 +308,7 @@ priv fn blocker_nominal_enter(env: Env, mut s: State, mut bc: BlockerContext, t:
 /// signature walked in a frame of its own.
 priv fn blocker_nominal(env: Env, mut s: State, mut bc: BlockerContext, t: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>) -> Option<CopyBlocker> fails { blood.Unsupported } {
     let (key, resolved_row) = nominal_walk_key(env, s, mut bc, t, slot, args)?
-    if blocker_nominal_probe(s, mut bc, key, args.len() == 0) is .Some(ans) { return ans }
+    if blocker_nominal_probe(s, mut bc, key) is .Some(ans) { return ans }
     blocker_nominal_enter(env, mut s, mut bc, t, key, resolved_row, slot.clone(), args.clone())?
 }
 
@@ -314,13 +323,13 @@ priv fn blocker_nominal_in_frame(env: Env, mut s: State, mut bc: BlockerContext,
         .Some(r.to_u64())
     }
     let key = nominal_row_key(resolved_row)
-    if blocker_nominal_probe(s, mut bc, key, true) is .Some(ans) { return ans }
+    if blocker_nominal_probe(s, mut bc, key) is .Some(ans) { return ans }
     let path = sig_prefix_path(bc.frames[fi].path, slot)
     blocker_nominal_enter(env, mut s, mut bc, t, key, resolved_row, move path, [])?
 }
 
 /// Type `t` of frame `fi`'s signature, interned into the body's table with the frame's arguments:
-/// the one way a nominal inside a signature becomes a key `blocker_nominal` can compare.
+/// how a generic nominal inside a signature becomes a key `blocker_nominal` can compare.
 priv fn blocker_import(env: Env, mut s: State, bc: BlockerContext, fi: u64, t: blood.TyId) -> blood.TyId fails { blood.Unsupported } {
     let sub = Subst.Concrete { args: bc.frames[fi].args.clone(), self_ty: Option.None }
     match bc.frames[fi].row {
@@ -330,8 +339,8 @@ priv fn blocker_import(env: Env, mut s: State, bc: BlockerContext, fi: u64, t: b
 }
 
 /// What stops type `t` of frame `fi` (0, the body's table, or a nominal's signature) from meeting
-/// `bc.rule`. A parameter of a nominal's frame is its argument, read in the body's table, and a
-/// nominal inside a signature is interned there first, so every nominal is keyed in one table.
+/// `bc.rule`. A parameter of a nominal's frame is its argument, read in the body's table; generic
+/// nominals inside a signature are interned first; zero-arg ones resolve via `row_from`.
 priv fn call_env_has_closure(env: Env, mut s: State) -> bool {
     let n = s.b.g.types.nodes.len()
     if n < s.body_closure_cursor {
@@ -580,15 +589,41 @@ priv fn blocker_walk_node(env: Env, mut s: State, mut bc: BlockerContext, fi: u6
     }
 }
 
+/// Shared-context walk over the selected `args`, rolling back temporary interning before returning
+/// or failing. A `State.blocker_cleared` hit skips populating local `cleared`/`cleared_tuples` for
+/// its descendants, so on an `.Ownership` depth refusal after a hit, retry once with `.Bypass` to
+/// preserve exact cold-walk verdicts.
+priv fn blocker_walk_selected(env: Env, mut s: State, generics: [blood.SigGeneric], args: [blood.TyId], want_linear: bool, rule: CallTypeRule, at: blood.Site) -> Option<(u64, CopyBlocker)> fails { blood.Unsupported } {
+    let cut = ty_cut(s)
+    let out = loop (cache: BlockerCache = .Ready) {
+        let bc = BlockerContext { rule, at, frames: [BlockerFrame { path: blood.SlotPath { slots: [] }, row: Option.None, args: [] }], cache }
+        let found: Option<(u64, CopyBlocker)> = try {
+            for i in 0..args.len() {
+                if (i < generics.len() && generics[i].linear) != want_linear { continue }
+                if blocker_walk(env, mut s, mut bc, 0, args[i])? is .Some(blocker) { break .Some((i, blocker)) }
+            } else { .None }
+        } catch {
+            err => {
+                ty_cut_back(mut s, cut)
+                if bc.cache is .Hit && err.feature is .Ownership { continue(.Bypass) }
+                fail err
+            }
+        }
+        break found
+    }
+    ty_cut_back(mut s, cut)
+    out
+}
+
 /// What stops `t` from meeting `rule`, or None. The instances the walk interns are given back
 /// before it answers, so asking leaves the body's table as it was.
 pub fn call_type_blocker(env: Env, mut s: State, t: blood.TyId, rule: CallTypeRule, at: blood.Site) -> Option<CopyBlocker> fails { blood.Unsupported } {
     if blood.Ordinal.index(t) < s.b.g.types.nodes.len() && s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never { return Option.None }
-    let cut = ty_cut(s)
-    let bc = BlockerContext { rule, at, frames: [BlockerFrame { path: blood.SlotPath { slots: [] }, row: Option.None, args: [] }] }
-    let out = try { blocker_walk(env, mut s, mut bc, 0, t)? } catch { err => { ty_cut_back(mut s, cut); fail err } }
-    ty_cut_back(mut s, cut)
-    out
+    let one: [blood.TyId; 1] = [t]
+    match blocker_walk_selected(env, mut s, [], one[..], false, rule, at)? {
+        .Some((_, blocker)) => .Some(blocker)
+        .None => .None
+    }
 }
 
 /// Whether the subject's own rigid parameter `index` carries a marker bound implying `need`
