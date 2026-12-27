@@ -84,7 +84,9 @@ rt_args() {
 
     pkg=apps/$app/package.blood
     [ -f "$pkg" ] || die "no such app: $pkg (apps/<app>/package.blood is the app's manifest)"
-    [ -f tools/check-release-tarball.sh ] || die "tools/check-release-tarball.sh is missing"
+    for _rt_req in apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood; do
+        [ -f "$_rt_req" ] || die "$_rt_req is missing"
+    done
     [ -f tools/release-readme.sh ] || die "tools/release-readme.sh is missing"
     # Render one README up front, so a bad channel or registry row fails before any build does;
     # tools/release-readme.sh owns those rules and names the fault on stderr.
@@ -193,15 +195,34 @@ rt_gate() { # asset count, what the assets are, tarballs...
     count=$1
     what=$2
     shift 2
-    printf '  gate       tools/check-release-tarball.sh --strict\n'
+    # Always build blood-dev from this checkout so an older external binary cannot omit newer checks.
+    gate_bdev=$work/blood-dev
+    if [ ! -x "$gate_bdev" ]; then
+        bdev_src=$work/bdev-src
+        bdev_log=$work/logs/bdev-build.log
+        rm -rf -- "$bdev_src" "$work/bdev-db"
+        mkdir -p "$bdev_src/pkg" "$bdev_src/apps"
+        cp -R "$root/std" "$bdev_src/std"
+        cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$bdev_src/pkg/"
+        cp -R "$root/apps/bdev" "$bdev_src/apps/bdev"
+        printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
+        printf '  blood-dev  building release-check from checkout\n'
+        if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR -u BLOOD_NATIVE_TARGET BLOOD_STD_STORE=0 \
+            "$blood" --db "$work/bdev-db" build --dev bdev.main -o "$gate_bdev") > "$bdev_log" 2>&1; then
+            tail -n 40 "$bdev_log" >&2
+            die "failed to build blood-dev for release-check (log: $bdev_log)"
+        fi
+        chmod 0755 "$gate_bdev"
+    fi
+    printf '  gate       blood-dev release-check --strict\n'
     gate_log=$work/logs/gate.log
     status=0
-    sh tools/check-release-tarball.sh --strict --name "$tool" "$@" > "$gate_log" 2>&1 || status=$?
+    "$gate_bdev" release-check --strict --name "$tool" "$@" > "$gate_log" 2>&1 || status=$?
     cat "$gate_log"
     [ "$status" -eq 0 ] || die "the release gate rejected $what (log: $gate_log)"
     if grep -q '^skip ' "$gate_log"; then
         die "the release gate skipped a check; --strict must inspect every asset"
     fi
-    grep -q "^check-release-tarball: ok: $count asset(s), 0 check(s) skipped\$" "$gate_log" ||
+    grep -q "^blood-dev release-check: ok: $count asset(s), 0 check(s) skipped\$" "$gate_log" ||
         die "the release gate did not report $count clean asset(s) for $what (log: $gate_log)"
 }

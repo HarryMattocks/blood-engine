@@ -2496,7 +2496,7 @@ else
             if (in_win_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) win_cpu = 1
         }
         job == "cold-bootstrap-gate" {
-            if (/check-release-tarball\.sh/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
+            if (/release-check/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
         }
         END {
             if (emit_cpu && emit_chk && win_cpu && gate_ok) exit 0
