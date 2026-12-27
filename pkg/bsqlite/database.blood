@@ -283,7 +283,8 @@ priv fn db_idle(db: Database) needs { std.sys.Fs } fails { Error } {
 
 /// A prepared statement's boundary. A write that has yet to take the write
 /// lock proves the names before it enters execution, so that refusal leaves
-/// no error behind for reset.
+/// no error behind for reset (optional DDL defers that check into
+/// `step_checked`, which records failures on the statement for reset).
 priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fails { Error } {
     let writes = plan.writes
     // An EXCLUSIVE WAL write or command (COMMIT, ROLLBACK, VACUUM, PRAGMA)

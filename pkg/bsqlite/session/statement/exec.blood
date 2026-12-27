@@ -737,7 +737,8 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         // observed and the plan is rebound against it.
         let optional_schema = st.plan.body is .Schema && ddl_is_optional(st.plan.source)
         if !in_transaction(s.pager) {
-            let eager_rb = st.plan.writes || (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
+            let eager_rb = (st.plan.writes && !optional_schema) ||
+                (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
             if st.plan.writes && !optional_schema && s.pager.lease.access is .SharedWriter {
                 acquire_wal_write_lock(mut s.pager)?
                 pre_locked = true
@@ -762,15 +763,24 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         }
         if !in_transaction(s.pager) && !pre_locked && optional_schema &&
             schema_plan_writes(st.plan) {
-            if s.pager.lease.access is .SharedWriter {
+            let wal = s.pager.lease.access is .SharedWriter
+            let rb = !wal && is_rollback_dynamic(s.pager) &&
+                writer_access(s.pager.lease.access) && s.pager.files.main is .Some
+            if wal || rb {
+                // Drop the read lock before waiting on a write lock to avoid
+                // WAL READ_LOCK -> WRITE_LOCK inversion against checkpoints and
+                // rollback .Shared -> .Exclusive upgrades.
+                release_read_lock(mut s.pager)
+                if s.pager.phase is .Poisoned { fail Error.Io }
+            }
+            if wal {
                 if !(s.pager.lease.scope is .PrivateVolume) &&
                     !try_wal_write_lock(mut s.pager)? {
                     verify_writer_names(s.pager)?
                 }
                 acquire_wal_write_lock(mut s.pager)?
                 pre_locked = true
-            } else if is_rollback_dynamic(s.pager) &&
-                writer_access(s.pager.lease.access) && s.pager.files.main is .Some {
+            } else if rb {
                 ensure_rollback_write_in(mut s, maps)?
                 pre_locked = true
             }
