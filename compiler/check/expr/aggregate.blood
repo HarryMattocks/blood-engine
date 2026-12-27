@@ -457,7 +457,7 @@ pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) 
     }
     let tuple_open = false
     if tuple_hint is .None && r.ctx.elab is .Check { expected, .. } {
-        let head = elab_head(mut s, expected)
+        let head = nominal_hint_head(mut s, expected, site(r.expr))?
         if pat_node(s.b.g.types, head, site(r.expr))? is .Tuple { items: hints }
             && hints.len() == items.len()
         {

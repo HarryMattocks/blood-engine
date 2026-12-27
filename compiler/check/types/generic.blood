@@ -1383,7 +1383,12 @@ priv fn infer_open_compound_expr(
     if (sig.generics.len() == 0 && !open_self) || e.id >= env.d.exprs.len() { return false }
     let idx = blood.Ordinal.index(slot_ty)
     if idx >= sig.types.nodes.len() { return false }
-    match sig.types.nodes[idx] {
+    let (target, peeled) = match sig.types.nodes[idx] {
+        .View { elem } if binder is .View => (blood.Ordinal.index(elem), true)
+        _ => (idx, false)
+    }
+    if target >= sig.types.nodes.len() { return false }
+    match sig.types.nodes[target] {
         .Tuple { items: slot_items } => match env.d.exprs[e.id] {
             std.meta.ExprNode.Tuple { items } => items.len() == slot_items.len()
                 && (for st in slot_items {
@@ -1393,10 +1398,11 @@ priv fn infer_open_compound_expr(
         }
         .Array { elem, len } => match env.d.exprs[e.id] {
             std.meta.ExprNode.List { items, clause: .None } =>
-                if items.len() == 0 { len == 0 } else { !infer_slot_is_bare_open(sig, inf, elem) }
+                if items.len() == 0 { !peeled && len == 0 }
+                else { !infer_slot_is_bare_open(sig, inf, elem) }
             _ => false
         }
-        .Slice { elem } => match env.d.exprs[e.id] {
+        .Slice { elem } if !peeled => match env.d.exprs[e.id] {
             std.meta.ExprNode.List { items, clause: .None } =>
                 if items.len() == 0 { binder is .View }
                 else { !infer_slot_is_bare_open(sig, inf, elem) }

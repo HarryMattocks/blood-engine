@@ -118,15 +118,19 @@ pub fn list_literal(env: Env, mut s: State, r: Request, items: Vec<std.meta.List
     let open_elem: Option<blood.TyId> = .None
     if expected_wire is .None && r.ctx.elab is .Check { expected, .. } {
         let head = elab_head(mut s, expected)
-        if std_vec(env, s, head, at)? is .Some(ve) {
+        let peeled = nominal_hint_head(mut s, head, at)?
+        if std_vec(env, s, peeled, at)? is .Some(ve) {
             if elab_open_hint(mut s, ve)? is .Some(hint) {
-                open_vec_ty = .Some(head)
+                open_vec_ty = .Some(peeled)
                 open_elem = .Some(hint)
             }
         } else {
             let raw: Option<blood.TyId> = match pat_node(s.b.g.types, head, at)? {
                 .Slice { elem: se } => .Some(below(head, se, at)?)
                 .Array { elem: ae, .. } => .Some(below(head, ae, at)?)
+                .View => if pat_node(s.b.g.types, peeled, at)? is .Array { elem: ae, .. } {
+                    .Some(below(peeled, ae, at)?)
+                } else { .None }
                 _ => .None
             }
             if raw is .Some(re) { open_elem = elab_open_hint(mut s, re)? }
