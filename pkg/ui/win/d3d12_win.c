@@ -928,6 +928,16 @@ static D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu_start(ID3D12DescriptorHeap *heap) {
     return h;
 }
 
+static D3D12_RESOURCE_ALLOCATION_INFO device_alloc_info(
+    ID3D12Device *dev, const D3D12_RESOURCE_DESC *rd) {
+    typedef D3D12_RESOURCE_ALLOCATION_INFO *(STDMETHODCALLTYPE *UiPfnGetAllocInfo)(
+        ID3D12Device *, D3D12_RESOURCE_ALLOCATION_INFO *, UINT, UINT, const D3D12_RESOURCE_DESC *);
+    D3D12_RESOURCE_ALLOCATION_INFO info = {0};
+    UiPfnGetAllocInfo fn = (UiPfnGetAllocInfo)(void *)dev->lpVtbl->GetResourceAllocationInfo;
+    (void)fn(dev, &info, 0u, 1u, rd);
+    return info;
+}
+
 static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(UiGpu *g, uint32_t slot) {
     D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu_start(g->srv_heap);
     h.ptr += (SIZE_T)slot * (SIZE_T)g->srv_inc;
@@ -1655,9 +1665,7 @@ static uint64_t upload_commit_bytes(
     const uint64_t align = (uint64_t)D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     uint64_t stage_commit = align_up_sat(stage_bytes, align);
     D3D12_RESOURCE_DESC rd = make_tex2d_desc(w, h, fmt, D3D12_RESOURCE_FLAG_NONE);
-    D3D12_RESOURCE_ALLOCATION_INFO info = { 0uLL, 0uLL };
-    // Explicit out-parameter vtable slot matches heap_cpu_start (SDK and MinGW-w64 v10+).
-    (void)dev->lpVtbl->GetResourceAllocationInfo(dev, &info, 0u, 1u, &rd);
+    D3D12_RESOURCE_ALLOCATION_INFO info = device_alloc_info(dev, &rd);
     uint64_t tex_commit = (info.SizeInBytes != 0uLL && info.SizeInBytes != UINT64_MAX)
         ? align_up_sat(info.SizeInBytes, align)
         : stage_commit;

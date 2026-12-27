@@ -984,6 +984,7 @@ int main(void) {
     t_fail_sig = 1u;
     assert(ui_gpu_read_pixels(g, fb, 128u * 128u * 4u) == 0uLL);
     t_fail_sig = 0u;
+    assert(ui_gpu_debug_error_count(g) == 0uLL);
     assert(ui_gpu_recover_device_removed(g));
     assert(g->images[keep - 1u].tex != NULL && g->images[keep - 1u].srv_slot >= SRV_SLOT_TEX_POOL);
     assert(g->retired_res_len == 0u && g->retired_srv_len == 0u);
@@ -1008,6 +1009,7 @@ int main(void) {
         ui_gpu_destroy(tmp);
     }
     assert(GetProcessHandleCount(GetCurrentProcess(), &h1) && h1 <= h0 + 2u);
+    assert(ui_gpu_debug_error_count(g) == 0uLL);
     ui_gpu_destroy(g);
     free(big); free(px); free(fb);
     printf("async_img: ok\n");
@@ -2303,6 +2305,8 @@ test "d3d12_win.c descriptor-handle helpers compile against SDK and both MinGW-w
         let gpu_src: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
         assert !gpu_src.contains("ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart")
         assert !gpu_src.contains("ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart")
+        assert !gpu_src.contains("ID3D12Device_GetResourceAllocationInfo")
+        assert !gpu_src.contains("->GetResourceAllocationInfo(")
         assert !gpu_src.contains("&IID_IDXGIFactory6")
         assert gpu_src.contains("&UI_IID_IDXGIFactory6")
 
@@ -2346,6 +2350,18 @@ struct ID3D12DescriptorHeap {
     SIZE_T cpu_base;
     UINT64 gpu_base;
 };
+typedef unsigned int UINT; typedef struct ID3D12Device ID3D12Device;
+typedef struct { UINT64 SizeInBytes, Alignment; } D3D12_RESOURCE_ALLOCATION_INFO;
+typedef struct { UINT64 Width; } D3D12_RESOURCE_DESC;
+#if defined(TEST_WIN10_SDK_19041)
+typedef D3D12_RESOURCE_ALLOCATION_INFO (STDMETHODCALLTYPE *SlotAllocFn)(
+    ID3D12Device *, UINT, UINT, const D3D12_RESOURCE_DESC *);
+#else
+typedef D3D12_RESOURCE_ALLOCATION_INFO *(STDMETHODCALLTYPE *SlotAllocFn)(
+    ID3D12Device *, D3D12_RESOURCE_ALLOCATION_INFO *, UINT, UINT, const D3D12_RESOURCE_DESC *);
+#endif
+typedef struct { SlotAllocFn GetResourceAllocationInfo; } ID3D12DeviceVtbl;
+struct ID3D12Device { const ID3D12DeviceVtbl *lpVtbl; };
 #if defined(TEST_MINGW_POISON)
 #define ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(This) \
     mingw_requires_WIDL_C_INLINE_WRAPPERS
@@ -2386,6 +2402,11 @@ static D3D12_GPU_DESCRIPTOR_HANDLE *fake_gpu(
     ret->ptr = self->gpu_base;
     return ret;
 }
+static D3D12_RESOURCE_ALLOCATION_INFO *fake_alloc(ID3D12Device *s,
+    D3D12_RESOURCE_ALLOCATION_INFO *r, UINT m, UINT n, const D3D12_RESOURCE_DESC *rd) {
+    (void)s; r->SizeInBytes = (m == 0u && n == 1u) ? rd->Width * 4uLL : 0uLL;
+    r->Alignment = 65536uLL; return r;
+}
 int main(void) {
 #if defined(TEST_WIN10_SDK_19041)
     typedef D3D12_CPU_DESCRIPTOR_HANDLE (STDMETHODCALLTYPE *SlotCpuFn)(ID3D12DescriptorHeap *);
@@ -2394,8 +2415,10 @@ int main(void) {
         (SlotCpuFn)(void *)fake_cpu,
         (SlotGpuFn)(void *)fake_gpu,
     };
+    const ID3D12DeviceVtbl dvtbl = { (SlotAllocFn)(void *)fake_alloc };
 #else
     static const ID3D12DescriptorHeapVtbl vtbl = { fake_cpu, fake_gpu };
+    static const ID3D12DeviceVtbl dvtbl = { fake_alloc };
 #endif
     ID3D12DescriptorHeap srv = { &vtbl, 0x1000u, 0x200000000uLL };
     ID3D12DescriptorHeap rtv = { &vtbl, 0x4000u, 0uLL };
@@ -2403,6 +2426,9 @@ int main(void) {
     if (srv_cpu(&gpu, 5u).ptr != 0x1000u + 160u) return 1;
     if (srv_gpu(&gpu, 7u).ptr != 0x200000000uLL + 224uLL) return 2;
     if (rtv_cpu(&gpu, 3u).ptr != 0x4000u + 192u) return 3;
+    ID3D12Device dev = { &dvtbl }; D3D12_RESOURCE_DESC rd = { 16384uLL };
+    D3D12_RESOURCE_ALLOCATION_INFO ai = device_alloc_info(&dev, &rd);
+    if (ai.SizeInBytes != 65536uLL || ai.Alignment != 65536uLL) return 4;
     return 0;
 }
 "##
