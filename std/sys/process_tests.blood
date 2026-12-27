@@ -4764,40 +4764,31 @@ test "run_bytes_batch finishes all commands under tight RLIMIT_NOFILE" {
     assert raw_status == 0
 }
 
-@derive(Copy)
-priv enum BatchHelperMode {
-    SingleThread,
-    WithWorker,
-}
-
 priv fn wait_pid_file(path: str) -> i32 {
+    if std.os.target() is .Windows | .Wasm { return 0 }
     for _ in 0..500 {
         let raw: str = provide { std.sys.SystemFs } { std.sys.Fs.read_text(path) ?? "" }
         if raw.contains("\n") {
             let parsed = std.num.parse_u64(raw.trim()) ?? 0
             if parsed > 1 && parsed <= std.sys.PID_MAX { return parsed.to_i32() }
         }
-        if !(std.os.target() is .Windows | .Wasm) {
-            provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10000) }
-        }
+        provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10000) }
     }
     0
 }
 
-priv fn kill_pid_quiet(pid: i32) {
+priv fn kill_quiet(targets: [i32]) {
     if std.os.target() is .Windows | .Wasm { return }
-    if pid <= 1 { return }
-    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+    provide { std.sys.ProcSys } {
+        for t in targets {
+            if t > 1 || t < -1 { let _ = std.sys.ProcSys.kill(t, std.sys.SIGKILL) }
+        }
+    }
 }
 
-priv fn kill_group_quiet(pgid: i32) {
+priv fn prep_sigterm_child(alarm_secs: u32) {
     if std.os.target() is .Windows | .Wasm { return }
-    if pgid <= 1 { return }
-    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(-pgid, std.sys.SIGKILL) }
-}
-
-priv fn reset_sigterm_default() {
-    if std.os.target() is .Windows | .Wasm { return }
+    let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(alarm_secs) }
     provide { std.sys.ProcSys } {
         let _ = std.rt.sigaction_swap(std.os.SIGTERM, std.os.SIG_DFL, 0)
         let clear = std.sys.SigSet { words: [0; 16] }
@@ -4807,63 +4798,44 @@ priv fn reset_sigterm_default() {
     }
 }
 
-priv fn batch_orphan_helper(script: str, mode: BatchHelperMode) -> i32 {
+priv fn batch_worker_child(script: str) -> i32 {
     if std.os.target() is .Windows | .Wasm { return 0 }
-    let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(15) }
-    reset_sigterm_default()
-    if mode is .WithWorker {
-        // Start one dedicated OS thread (independent of `PoolTasks` state and `BLOOD_THREADS`)
-        // whose inherited signal mask leaves `SIGTERM` unblocked while `run_batch` runs.
-        let flag = std.rt.cell_alloc_aligned(8, 8)
-        if flag == 0 { return 78 }
-        std.rt.atomic_store_at<u32>(flag, 0, .Relaxed)
-        let spawned = provide { std.sys.Threads.Live } {
-            std.sys.Thread.spawn(flag, { move addr =>
-                let _ = std.rt.atomic_cas_at<u32>(addr, 0, 1, .AcqRel, .Acquire)
-                while std.rt.atomic_load_at<u32>(addr, .Acquire) == 1 {
-                    if !(std.os.target() is .Windows | .Wasm) {
-                        provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10000) }
-                    }
+    prep_sigterm_child(15)
+    // Start one dedicated OS thread (independent of `PoolTasks` state and `BLOOD_THREADS`)
+    // whose inherited signal mask leaves `SIGTERM` unblocked while `run_batch` runs.
+    let flag = std.rt.cell_alloc_aligned(8, 8)
+    if flag == 0 { return 78 }
+    defer std.rt.cell_free_aligned(flag, 8)
+    std.rt.atomic_store_at<u32>(flag, 0, .Relaxed)
+    let .Ok(worker) = provide { std.sys.Threads.Live } {
+        std.sys.Thread.spawn(flag, { move addr =>
+            let _ = std.rt.atomic_cas_at<u32>(addr, 0, 1, .AcqRel, .Acquire)
+            while std.rt.atomic_load_at<u32>(addr, .Acquire) == 1 {
+                if !(std.os.target() is .Windows | .Wasm) {
+                    provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10000) }
                 }
-                0u8
-            })
-        }
-        let worker = match move spawned {
-            .Ok(handle) => handle,
-            .Err => {
-                std.rt.cell_free_aligned(flag, 8)
-                return 79
             }
-        }
-        let ready = for _ in 0..200 {
-            if std.rt.atomic_load_at<u32>(flag, .Acquire) == 1 { break true }
-            provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10000) }
-        } else {
-            false
-        }
-        if !ready {
-            std.rt.atomic_store_at<u32>(flag, 2, .Release)
-            let _ = std.sys.Thread.join(move worker)
-            std.rt.cell_free_aligned(flag, 8)
-            return 80
-        }
+            0u8
+        })
+    } else { return 79 }
+    let ready = for _ in 0..200 {
+        if std.rt.atomic_load_at<u32>(flag, .Acquire) == 1 { break true }
+        provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10000) }
+    } else { false }
+    if ready {
         let _ = provide { std.sys.SystemProcess } { try std.sys.run_batch([sh(script)], 1) }
         // Give a re-raised process-directed `SIGTERM` routed to the worker thread (for example on
         // macOS) time to terminate the process before exiting with the fallback status.
         provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(200_000) }
-        std.rt.atomic_store_at<u32>(flag, 2, .Release)
-        let _ = std.sys.Thread.join(move worker)
-        std.rt.cell_free_aligned(flag, 8)
-        return 77
     }
-    let _ = provide { std.sys.SystemProcess } { try std.sys.run_batch([sh(script)], 1) }
-    77
+    std.rt.atomic_store_at<u32>(flag, 2, .Release)
+    let _ = std.sys.Thread.join(move worker)
+    if ready { 77 } else { 80 }
 }
 
 priv fn batch_latch_refcount_child() -> i32 {
     if std.os.target() is .Windows | .Wasm { return 0 }
-    let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(10) }
-    reset_sigterm_default()
+    prep_sigterm_child(10)
     provide { std.sys.ProcSys } {
         let h1 = run_sigterm_hold_default()
         if !(h1 is .Owned) { return 10 }
@@ -4912,56 +4884,48 @@ test "batch SIGTERM latch refcounts overlapping holders and drains on last relea
 
 test "SIGKILL on a Linux batch parent terminates its grouped child via PR_SET_PDEATHSIG" {
     if !(std.os.target() is .Linux) { return }
-    let root: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_proc_pdeath")? }
+    let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_proc_pdeath")? }
     defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
-    let pf: str = std.path.join(root, "child.pid")
-    let script: str = "echo $$$$ > '$pf'; exec sleep 30"
-    let helper: i32 = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    let pf = std.path.join(root, "child.pid")
+    let script = "echo $$$$ > '$pf'; exec sleep 30"
+    let helper = provide { TreeProbeSys } { TreeProbeSys.fork() }
     assert helper >= 0
-    if helper == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(batch_orphan_helper(script, .SingleThread)) } }
-    let child_pid: i32 = wait_pid_file(pf)
-    kill_pid_quiet(helper)
-    let (reaped, _) = provide { std.sys.ProcSys } { wait_proc_child(helper)? }
-    assert reaped == helper
-    let dead: bool = child_pid > 1 && provide { std.os.Libc } { gone(child_pid) }
-    if !dead {
-        kill_group_quiet(child_pid)
-        kill_pid_quiet(child_pid)
+    if helper == 0 {
+        prep_sigterm_child(15)
+        let _ = provide { std.sys.SystemProcess } { try std.sys.run_batch([sh(script)], 1) }
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(77) }
     }
+    let child_pid = wait_pid_file(pf)
+    kill_quiet([helper])
+    let (reaped, _) = provide { std.sys.ProcSys } { wait_proc_child(helper)? }
+    let dead = child_pid > 1 && provide { std.os.Libc } { gone(child_pid) }
+    if !dead { kill_quiet([-child_pid, child_pid]) }
+    assert reaped == helper
     assert child_pid > 1
     assert dead
 }
 
 test "SIGTERM on a multithreaded batch parent kills the child process group and re-raises" {
     if std.os.target() is .Windows | .Wasm { return }
-    let root: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_proc_term")? }
+    let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_proc_term")? }
     defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
-    let pf_child: str = std.path.join(root, "child.pid")
-    let pf_gc: str = std.path.join(root, "gc.pid")
-    let script: str = "sleep 30 & echo $$! > '$pf_gc'; echo $$$$ > '$pf_child'; wait"
-    let helper: i32 = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    let pf_child = std.path.join(root, "child.pid")
+    let pf_gc = std.path.join(root, "gc.pid")
+    let script = "sleep 30 & echo $$! > '$pf_gc'; echo $$$$ > '$pf_child'; wait"
+    let helper = provide { TreeProbeSys } { TreeProbeSys.fork() }
     assert helper >= 0
-    if helper == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(batch_orphan_helper(script, .WithWorker)) } }
-    let child_pid: i32 = wait_pid_file(pf_child)
-    let gc_pid: i32 = if child_pid > 1 { wait_pid_file(pf_gc) } else { 0 }
-    if child_pid <= 1 || gc_pid <= 1 {
-        kill_pid_quiet(helper)
-        kill_group_quiet(child_pid)
-        kill_pid_quiet(child_pid)
-        kill_pid_quiet(gc_pid)
-        let _ = provide { std.sys.ProcSys } { wait_proc_child(helper)? }
-        assert false
-    }
-    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(helper, std.os.SIGTERM) }
+    if helper == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(batch_worker_child(script)) } }
+    let child_pid = wait_pid_file(pf_child)
+    let gc_pid = if child_pid > 1 { wait_pid_file(pf_gc) } else { 0 }
+    let sig = if child_pid > 1 && gc_pid > 1 { std.os.SIGTERM } else { std.sys.SIGKILL }
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(helper, sig) }
     let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(helper)? }
+    let child_dead = child_pid > 1 && provide { std.os.Libc } { gone(child_pid) }
+    let gc_dead = gc_pid > 1 && provide { std.os.Libc } { gone(gc_pid) }
+    if !child_dead || !gc_dead { kill_quiet([-child_pid, child_pid, gc_pid]) }
     assert reaped == helper
-    let child_dead: bool = provide { std.os.Libc } { gone(child_pid) }
-    let gc_dead: bool = provide { std.os.Libc } { gone(gc_pid) }
-    if !child_dead || !gc_dead {
-        kill_group_quiet(child_pid)
-        kill_pid_quiet(child_pid)
-        kill_pid_quiet(gc_pid)
-    }
+    assert child_pid > 1
+    assert gc_pid > 1
     assert (raw_status & 127) == std.os.SIGTERM
     assert child_dead
     assert gc_dead
