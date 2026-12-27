@@ -114,6 +114,7 @@ pub struct ByteCode {
     priv fiber_ops: Vec<Option<FiberOp>> = [],
     priv tape_pick: Option<u32> = .None,
     priv cstr_ops: VmCStrOps = VmCStrOps {},
+    priv vec_caps: Vec<u32> = [],
     priv fibers_ready: bool = false,
     priv ty_clone_masks: Vec<u8> = [],
     priv struct_by_def: Vec<u32> = [],
@@ -204,6 +205,10 @@ priv fn bc_func(mut bc: ByteCode, m: compiler.BirModule, index: Vec<Option<u32>>
         bc.block_off.push(bc.words.len())
         for ip in 0..b.insts.len() { let inst = b.insts[ip]; let w = bc_inst(mut bc, m, fn_, index, hosts, bb, ip, inst.op, inst.ownership, nr, ns); let op = w & 255; if !((op >= BC_CONST && op <= BC_SCALAR_MAX) || op == BC_DROP) { leaf = false }; bc.words.push(w) }
         let tw = bc_term(b.term, nr, nb); let top = tw & 255; if top == BC_TERM || top == BC_SWITCH { leaf = false }; bc.words.push(tw)
+    }
+    if leaf {
+        bc_cache_fibers(m, mut bc)
+        if u32_sorted_contains(bc.vec_caps, func) { leaf = false }
     }
     bc.funcs[at] = if leaf { base | BC_LEAF_BIT } else { base }; base
 }
