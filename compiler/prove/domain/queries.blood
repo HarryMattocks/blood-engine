@@ -919,12 +919,13 @@ priv fn vb_sub_sym_push_b2(
 
 /// Bitmask of non-exact `i2` entries in `rels` (`nr <= MAX_SUBREL_SCAN == 64`) eligible for
 /// `sr1.lhs - sr2.lhs <= d_c` from some `i1 != i2` in `lhs_hits`. Always runs the free span and
-/// same-root pass first. Runs the dense graph sweep (keeping each `sr1.lhs.root` hot in `sc.sssp`)
-/// only when `lhs_hits.len()` is strictly below both the distinct non-exact `base2` root count and
-/// `budget` and within `SSSP_WAYS`, capping speculative lookups at `budget` and charging `budget`
-/// once per `i1` source that queries the graph. Returns `need` (leaving unexamined candidates
-/// eligible for the budgeted RHS-first scan) on sparse graphs, when the sweep would not reduce
-/// sources, or when the lookup cap runs out.
+/// same-root pass first. Runs the graph sweep (keeping each `sr1.lhs.root` hot in `sc.sssp`) on
+/// overflow-free graphs (`ne < DIFF_DENSE_MAX_EDGES && sc.sssp_overflow_free`, independent of `ns`
+/// for `Mode.Infer`/`Mode.Check` parity) only when `lhs_hits.len()` is strictly below both the
+/// distinct non-exact `base2` root count and `budget` and within `SSSP_WAYS`, capping speculative
+/// lookups at `budget` and charging `budget` once per queried `i1` entry. Returns `need` (leaving
+/// unexamined candidates eligible for the budgeted RHS-first scan) when edges may overflow, when
+/// the sweep would not reduce sources, or when the lookup cap runs out.
 priv fn vb_sub_sym_i2_ok(
     f: FlowFacts,
     ns: u64,
@@ -977,12 +978,15 @@ priv fn vb_sub_sym_i2_ok(
     let ne = f.edges.len()
     let can_probe = ne > 0u64 && budget > 0u64 && (budget > 1u64 || any_span_dr)
     if !can_probe || ok == need { return ok }
-    if !more_b2 || nh >= budget || diff_plan_by_size(ns, ne) is .Some(.Sparse) { return need }
+    // Gate only on ns- and symbol-ID-independent f.edges properties (never DENSE_DIFF_LIMIT)
+    // so Mode.Infer and Mode.Check agree even when dead subtrees grow pool.base_ranges.
+    if !more_b2 || nh >= budget || ne >= DIFF_DENSE_MAX_EDGES { return need }
     if !synced {
         facts_ensure_synced(f, mut sc, true)
         synced = true
     }
-    if !sssp_is_dense(sc, ns, ne) { return need }
+    if !sc.sssp_overflow_free { return need }
+    let dense = sssp_is_dense(sc, ns, ne)
     let probe_b = budget
     for (i1, _, _) in lhs_hits {
         if ok == need { break }
@@ -990,16 +994,23 @@ priv fn vb_sub_sym_i2_ok(
         let r1 = sr1.lhs.root
         if r1.to_u64() >= ns { continue }
         let charged = false
+        let sink_checked = false
         for i2: u64 in 0..nr {
             let bit = 1u64 << i2
             if i2 == i1 || (need & bit) == 0u64 || (ok & bit) != 0u64 { continue }
             let (sr2, _, _, l2_lo, _, _, _) = rels[i2]
             if sr2.lhs.root == r1 || sr2.lhs.root.to_u64() >= ns { continue }
-            if ne >= DENSE_SPFA_MIN_EDGES {
-                // Ensure adjacency before testing sinks so budget accounting depends only on
-                // (f.edges, ns), not on whether a prior diff_build_adj cleared sssp_adj_ver.
-                let _ = sssp_ensure_adj(ns, f.edges, mut sc)
-                if sssp_known_sink(sc, ns, ne, r1) { break }
+            if !sink_checked && ne >= DENSE_SPFA_MIN_EDGES {
+                // Identical predicate (no edge with e.a == r1) in dense and sparse modes, so
+                // budget accounting depends only on f.edges, not ns or sssp_adj_ver residency.
+                sink_checked = true
+                let is_sink = if dense {
+                    let _ = sssp_ensure_adj(ns, f.edges, mut sc)
+                    sssp_known_sink(sc, ns, ne, r1)
+                } else {
+                    !diff_has_out(ns, f.edges, r1)
+                }
+                if is_sink { break }
             }
             if probe_b == 0u64 { return need }
             let before = probe_b

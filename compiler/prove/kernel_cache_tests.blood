@@ -2283,22 +2283,31 @@ test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead 
     for k: u32 in 0u32..8u32 {
         assert kct_count_src(sc_sparse, 11u32 + k * 2u32) == 0u64
     }
-    // Sparse with 1 lhs_hit and 4 distinct base2 roots still avoids speculative C_i solves.
+    // Parity across DENSE_DIFF_LIMIT vs + 1 (34-pair budget-cap proof; Infer/Check invariance).
     let fsp1 = FlowFacts.new()
-    for _i in 0u64..(DENSE_DIFF_LIMIT + 8u64) { fsp1.spans.push(u) }
-    for k: u32 in 0u32..4u32 {
+    for _i in 0u64..DENSE_DIFF_LIMIT { fsp1.spans.push(u) }
+    for k: u32 in 0u32..34u32 {
         let b = 10u32 + k * 3u32
         FlowFacts.add_sub_rel(
             mut fsp1, b,
             Aff { root: b + 1u32, offset: 0, scale: 1 },
             Aff { root: b + 2u32, offset: 0, scale: 1 },
         )
-        FlowFacts.add_edge(mut fsp1, b + 1u32, 3u32, 0, 0, BoundKind.Inclusive)
+        if k >= 1u32 && k < 33u32 {
+            FlowFacts.add_edge(mut fsp1, b, 0u32, 0, 0, BoundKind.Inclusive)
+            FlowFacts.add_edge(mut fsp1, b + 2u32, 0u32, 0, 0, BoundKind.Inclusive)
+        }
     }
-    FlowFacts.add_edge(mut fsp1, 0u32, 10u32, 0, 0, BoundKind.Inclusive)
-    let sc_sp1 = DiffScratch {}
-    assert !vb_proves_via_sub_sym(mut sc_sp1, fsp1, a0, 1000, 0, a1, 0)
-    assert kct_count_src(sc_sp1, 11u32) == 0u64
+    FlowFacts.add_edge(mut fsp1, 109u32, 0u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut fsp1, 11u32, 110u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut fsp1, 111u32, 12u32, 0, 0, BoundKind.Strict)
+    let d0_p = Aff { root: 10u32, offset: 0, scale: 1 }
+    let sc_4096 = DiffScratch {}
+    assert vb_proves_via_sub_sym(mut sc_4096, fsp1, d0_p, 1000, 1, a0, 0)
+    fsp1.spans.push(u)
+    let sc_4097 = DiffScratch {}
+    assert vb_proves_via_sub_sym(mut sc_4097, fsp1, d0_p, 1000, 1, a0, 0)
+    assert sc_4097.adj_stamp.len() == 0u64
     // Dense with 6 lhs_hits (<= SSSP_WAYS) and 1 scaled base2 root skips all C_i solves.
     let fdn = FlowFacts.new()
     let u10 = Option.Some(Span.Unsigned { bits: 64, lo: 10, hi: 1000 })
@@ -2402,6 +2411,15 @@ test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead 
     let syc = false
     let mc = vb_sub_sym_i2_ok(fdet, 100u64, rels_d, hits_d, t_det, 0, mut bc, mut sc_cold, mut syc)
     assert mw == 12u64 && mc == mw && bw == 2u64 && bc == bw
+    // Direct mask, budget, and sink-skip parity across DENSE_DIFF_LIMIT vs + 1 (no sparse adj).
+    for lim in [DENSE_DIFF_LIMIT, DENSE_DIFF_LIMIT + 1u64] {
+        let sc_l = DiffScratch {}
+        let bl = 3u64
+        let syl = false
+        let ml = vb_sub_sym_i2_ok(fdet, lim, rels_d, hits_d, t_det, 0, mut bl, mut sc_l, mut syl)
+        assert ml == 12u64 && bl == 2u64
+        if lim > DENSE_DIFF_LIMIT { assert sc_l.adj_stamp.len() == 0u64 }
+    }
 
     // 3. facts_proves_scaled_bridge skips e2.b solves when lhs_root cannot reach any e1.a,
     // and keeps exact mul (div_mode=false) and div (div_mode=true) bounds.
