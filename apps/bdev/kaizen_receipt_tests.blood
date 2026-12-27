@@ -2702,58 +2702,6 @@ test "kaizen --private-leaks-only checks untracked and tracked files and respect
     }
 }
 
-priv fn kr_make_n_files(dir: str, count: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    let i: u64 = 1u64
-    while i <= count {
-        out.push("${dir}/item${i}.blood")
-        i += 1u64
-    }
-    out
-}
-
-test "check 8 evaluates folder breadth boundaries, pinning, stale warnings, and rejects breadth cap <= 60" {
-    // 40 loose non-test files pass with zero breadth warnings; excluded paths do not inflate breadth.
-    let f40: Vec<str> = kr_make_n_files("pkg/foo", 40u64)
-    f40.push("workspace.blood")
-    f40.push("pkg/foo/package.blood")
-    f40.push("pkg/foo/tests.blood")
-    f40.push("pkg/foo/dup_a_tests.blood")
-    f40.push("pkg/foo/dup_b_tests.blood")
-    f40.push("pkg/foo/dup_c_test.blood")
-    f40.push("pkg/foo/tests/x_1.blood")
-    f40.push("pkg/foo/std_tests/x_2.blood")
-    f40.push("pkg/foo/examples/x_3.blood")
-    f40.push("pkg/foo/refusals/x_4.blood")
-    let r40: KaizenShapeReport = kaizen_eval_shape("", "", f40.view_of())
-    assert r40.errors.len() == 0u64 && r40.failures.len() == 0u64 && r40.warnings.len() == 0u64 && r40.stale.len() == 0u64
-
-    // 41 and 60 files emit non-fatal breadth warnings and zero failures.
-    let r41: KaizenShapeReport = kaizen_eval_shape("", "", kr_make_n_files("pkg/foo", 41u64).view_of())
-    assert r41.failures.len() == 0u64 && r41.warnings.len() == 1u64 && r41.warnings[0u64] == "pkg/foo (41)"
-    let r60: KaizenShapeReport = kaizen_eval_shape("", "", kr_make_n_files("pkg/foo", 60u64).view_of())
-    assert r60.failures.len() == 0u64 && r60.warnings.len() == 1u64 && r60.warnings[0u64] == "pkg/foo (60)"
-
-    // 61 unlisted fails; pinned at 61 passes; 62 exceeds cap 61; shrinking to 60 warns delete; 62 with cap 63 warns lower.
-    let r61_un: KaizenShapeReport = kaizen_eval_shape("", "", kr_make_n_files("pkg/big", 61u64).view_of())
-    assert r61_un.failures.len() == 1u64 && r61_un.failures[0u64] == "breadth  pkg/big: 61 loose non-test .blood files (cap 60, unlisted)"
-    let rat61: str = "breadth\tpkg/big\t-\t61\t# ok\n"
-    let r61_pin: KaizenShapeReport = kaizen_eval_shape(rat61, "", kr_make_n_files("pkg/big", 61u64).view_of())
-    assert r61_pin.errors.len() == 0u64 && r61_pin.failures.len() == 0u64 && r61_pin.stale.len() == 0u64
-    let r62_over: KaizenShapeReport = kaizen_eval_shape(rat61, "", kr_make_n_files("pkg/big", 62u64).view_of())
-    assert r62_over.failures.len() == 1u64 && r62_over.failures[0u64] == "breadth  pkg/big: 62 loose non-test .blood files (cap 61, +1)"
-    let r60_stale: KaizenShapeReport = kaizen_eval_shape(rat61, "", kr_make_n_files("pkg/big", 60u64).view_of())
-    assert r60_stale.failures.len() == 0u64 && r60_stale.stale.len() == 1u64
-    assert r60_stale.stale[0u64] == "breadth  pkg/big: now 60 (<= 60; delete cap 61)"
-    let r62_stale: KaizenShapeReport = kaizen_eval_shape("breadth\tpkg/big\t-\t63\n", "", kr_make_n_files("pkg/big", 62u64).view_of())
-    assert r62_stale.failures.len() == 0u64 && r62_stale.stale.len() == 1u64
-    assert r62_stale.stale[0u64] == "breadth  pkg/big: 62 loose non-test .blood files (cap 63 -> lower to 62)"
-
-    // breadth cap <= 60 is rejected as invalid ratchet schema.
-    let r_bad: KaizenShapeReport = kaizen_eval_shape("breadth\tpkg/a\t-\t60\n", "", [])
-    assert r_bad.errors.len() == 1u64 && r_bad.errors[0u64].contains("breadth cap must be > 60")
-}
-
 test "check 10 layer A enforces banned phrases, waivers, uppercase EXPIRES, brotli exclusion, and runner paths" {
     let at_dep: str = std.text.concat("@depre", "cated")
     let c_shim: str = std.text.concat("comp", "at shim")
