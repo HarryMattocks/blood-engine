@@ -333,16 +333,6 @@ static void signal_wake(LinuxShell *s) {
     }
 }
 
-static bool visit_wake_shell(void *ptr, void *ctx) {
-    (void)ctx;
-    signal_wake((LinuxShell *)ptr);
-    return false;
-}
-
-void blood_linux_wake_ui(void) {
-    (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
-}
-
 static void wake_shell_for_close(void *ptr) {
     LinuxShell *s = (LinuxShell *)ptr;
     if (!s) return;
@@ -1905,6 +1895,16 @@ static void close_shell_deferred(void *ptr) {
 uint64_t blood_linux_close(uint64_t host) {
     (void)ui_host_table_close(&g_shells, host, wake_shell_for_close, close_shell_deferred);
     return 0;
+}
+
+static bool visit_wake_shell(void *ptr, void *ctx) {
+    (void)ctx;
+    signal_wake((LinuxShell *)ptr);
+    return false;
+}
+
+void blood_linux_wake_ui(void) {
+    (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
 }
 
 
