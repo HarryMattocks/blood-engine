@@ -369,7 +369,7 @@ fn close_nominals<R: blood_core.Reads + FrontReads>(mut ctx: R, mut rows: SigsVi
 priv fn stub_bake_vm_string_allocator(symbol: compiler.SymbolName, mut answer: InstanceBody) -> bool {
     let .Public { qualified, inst: .None } = symbol else { return false }
     // Cheap name pre-filter before decoding the body; `vm_string_allocator` below is authoritative.
-    if qualified != "std.rt.str_with_capacity" && qualified != "std.rt.str_reserve" { return false }
+    if !blood.eval.is_vm_string_allocator_name(qualified) { return false }
     let .Some(func) = (try blood.link.decode_unit_parts(answer.id, answer.unit, answer.refs, answer.unit.body)).ok() else {
         return false
     }
