@@ -274,27 +274,12 @@ priv fn memo_claim<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, hash: u64, key: [u8]
     at
 }
 
-@budget(max_heap_allocs: 0)
-fn MemoBook.find_bytes<Msg>(m: MemoBook<Msg>, hash: u64, scope: ui.Id, key: [u8]) -> Option<u64> {
-    memo_find(m, hash, scope, key, .None)
-}
-
-@budget(max_heap_allocs: 0)
-fn MemoBook.find<Msg>(m: MemoBook<Msg>, hash: u64, scope: ui.Id, key: str) -> Option<u64> {
-    memo_find(m, hash, scope, key, .None)
-}
-
 fn MemoBook.claim<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, key: str) -> u64 {
     memo_claim(mut m, scope, scope.child(key).bits, key, .None)
 }
 
 fn MemoBook.claim_bytes<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, key: [u8]) -> u64 {
     memo_claim(mut m, scope, scope.child_bytes(key).bits, key, .None)
-}
-
-@budget(max_heap_allocs: 0)
-fn MemoBook.find_prefixed<Msg>(m: MemoBook<Msg>, hash: u64, scope: ui.Id, prefix: str, ix: u64) -> Option<u64> {
-    memo_find(m, hash, scope, prefix, .Some(ix))
 }
 
 fn MemoBook.claim_prefixed<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, prefix: str, ix: u64) -> u64 {
