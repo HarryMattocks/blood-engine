@@ -1339,7 +1339,7 @@ priv fn std_catalog_borrowable(dir: str, summary: StdSummary) -> bool needs { st
 
 /// Attach the shared `std.catalog` and `std.catalog.index` named by `lazy_cat.base_ref` (if any)
 /// strictly from `std_backing` (never from `.blood/`). Closes `local_frozen` and returns `.None`
-/// on mismatch, missing/writable file, Windows, or `BackingVerify.Audit` (so callers fall back to
+/// on mismatch, missing/writable file, non-Linux/macOS, or `BackingVerify.Audit` (falling back to
 /// eager full-chunk verification or a clean miss without modifying toolchain files).
 priv fn catalog_attach_std_base(
     mut lazy_cat: CatalogLazy,

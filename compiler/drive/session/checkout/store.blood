@@ -1344,6 +1344,16 @@ priv fn std_catalog_file(dir: str) -> CheckoutFile {
     }
 }
 
+priv fn catalog_frame_body_ok(view: [u8], hdr: CatalogFrameHeader) -> bool {
+    let rt_end = CATALOG_HEADER_LEN + hdr.runtime_len
+    let decls_end = rt_end + hdr.decls_len
+    blood_core.digest(CATALOG_RUNTIME_DOMAIN, view[CATALOG_HEADER_LEN..rt_end]) ==
+        hdr.runtime_digest &&
+        catalog_decls_verify_all(
+            view[rt_end..decls_end], view[decls_end..view.len()], hdr.decls_digest,
+        )
+}
+
 /// Verify an already-loaded framed v10 catalog buffer against `digest`, returning its parsed
 /// header when header, `runtime_digest`, `decls_digest`, and every 8 KiB chunk match.
 priv fn catalog_frame_verify(
@@ -1351,20 +1361,8 @@ priv fn catalog_frame_verify(
     limit: u64,
     digest: blood_core.ContentDigest,
 ) -> Option<CatalogFrameHeader> {
-    let file_len = view.len()
-    let hdr = catalog_header_parse(view, file_len, limit, digest)?
-    let rt_end = CATALOG_HEADER_LEN + hdr.runtime_len
-    let decls_end = rt_end + hdr.decls_len
-    if blood_core.digest(CATALOG_RUNTIME_DOMAIN, view[CATALOG_HEADER_LEN..rt_end]) !=
-        hdr.runtime_digest
-    {
-        return .None
-    }
-    if !catalog_decls_verify_all(
-        view[rt_end..decls_end], view[decls_end..file_len], hdr.decls_digest,
-    ) {
-        return .None
-    }
+    let hdr = catalog_header_parse(view, view.len(), limit, digest)?
+    if !catalog_frame_body_ok(view, hdr) { return .None }
     .Some(hdr)
 }
 
@@ -1385,19 +1383,7 @@ priv fn catalog_bytes_file(
     if file_len > initial && !catalog_read_exact_at(fd, initial, file_len - initial, mut buf) {
         return .None
     }
-    let rt_end = CATALOG_HEADER_LEN + hdr.runtime_len
-    let decls_end = rt_end + hdr.decls_len
-    let view = buf.view_of()
-    if blood_core.digest(CATALOG_RUNTIME_DOMAIN, view[CATALOG_HEADER_LEN..rt_end]) !=
-        hdr.runtime_digest
-    {
-        return .None
-    }
-    if !catalog_decls_verify_all(
-        view[rt_end..decls_end], view[decls_end..file_len], hdr.decls_digest,
-    ) {
-        return .None
-    }
+    if !catalog_frame_body_ok(buf.view_of(), hdr) { return .None }
     .Some(buf.into_vec())
 }
 

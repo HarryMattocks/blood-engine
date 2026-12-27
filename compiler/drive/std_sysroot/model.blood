@@ -531,7 +531,7 @@ priv enum StdCatalogSource {
     /// Borrowable read-only `std.catalog` + `std.catalog.index` in a sealed toolchain sysroot.
     Shared { dir: str }
     /// Authenticated `std.catalog` declarations loaded eagerly for flat packing (user cache,
-    /// writable sysroot, or Windows).
+    /// writable sysroot, or non-Linux/macOS target).
     Flat { decls: Vec<V2Decl> }
 }
 
@@ -1599,16 +1599,19 @@ priv fn query_std_overlay_with(
             let .Some(m) = memo else { return .None }
             if query_std_selects_blocked(cmd, selectors, m.table) { return .None }
             if !query_std_backing_matches(mut owner, lib, dir, want_tree) { return .None }
-            let shared_dir = query_std_backing(lib).dir()
-            let src = match shared_dir {
-                .Some(sd) if sd != dir => {
-                    match open_std_catalog_source(sd, m.table.summary, .Shared) {
-                        .Some(hit) => move hit
-                        .None => open_std_catalog_source(dir, m.table.summary, .Eager)
-                            ?? return .None
-                    }
+            let primary = std_bundle(lib.dir, lib.key)
+            let src = if lib.dir != "" && primary != dir {
+                let mode = if query_std_backing(lib).dir() is .Some(sd) && sd == primary {
+                    GenesisOpen.Shared
+                } else {
+                    GenesisOpen.Eager
                 }
-                _ => open_std_catalog_source(dir, m.table.summary, .Eager) ?? return .None
+                match open_std_catalog_source(primary, m.table.summary, mode) {
+                    .Some(hit) => move hit
+                    .None => open_std_catalog_source(dir, m.table.summary, .Eager) ?? return .None
+                }
+            } else {
+                open_std_catalog_source(dir, m.table.summary, .Eager) ?? return .None
             }
             (StdOverlay { origin: .Backed, catalog_source: move src }, m.table.clone())
         }

@@ -215,8 +215,6 @@ pub fn frozen_checkout_index_from_mapped_verified(move header: FrozenCheckoutHea
     })
 }
 
-/// Whether a lazily authenticated mapped `FrozenCheckoutIndex` detected chunk corruption or an
-/// invalid read during any prior probe. Always `false` for owned or eagerly verified indices.
 /// Layer `local` (rows `[0..L)`) over a single flat read-only `base` (rows `[L..L+S)`).
 /// Local entries win on `public_exact`, `row_of`, and same-package private lookups;
 /// `dot_bucket` merges sorted and deduplicated; `file_entries` appends base rows shifted by `L`.
@@ -238,6 +236,8 @@ pub fn FrozenCheckoutIndex.with_base(
     .Some(move out)
 }
 
+/// Whether a lazily authenticated mapped `FrozenCheckoutIndex` detected chunk corruption or an
+/// invalid read during any prior probe. Always `false` for owned or eagerly verified indices.
 pub fn frozen_checkout_index_is_corrupt(f: FrozenCheckoutIndex) -> bool {
     if f.auth.is_corrupt() { return true }
     if f.base is .Some(b) { return b.view().auth.is_corrupt() }
