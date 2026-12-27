@@ -162,9 +162,17 @@ test "gen-guide renders includes, skips code links, stages directory, and checks
         assert std.sys.Fs.read_text("${root}/out/demo.md")?.contains("Plain text line")
         assert run_gen_guide(.Some(root.clone()), true, .Some("${root}/out")) == 0u8
         std.sys.Fs.write("${root}/out/extra.md", std.bytes.of_str("# Extra\n"))?
-        assert gen_guide_check(root, "${root}/out") == 1u8
+        let (extra_rc, extra_err): (u8, str) = provide { std.sys.Stdio.Capture } {
+            let rc: u8 = gen_guide_check(root, "${root}/out")
+            (rc, std.sys.Stdio.Capture.stderr_text() ?? "")
+        }
+        assert extra_rc == 1u8
+        assert extra_err.contains("unexpected entry 'extra.md'")
+        assert extra_err.contains("remove unexpected entries")
         std.sys.Fs.remove("${root}/out/extra.md")?
         std.sys.Fs.write("${root}/out/demo.md", std.bytes.of_str("drift\n"))?
+        assert gen_guide_check(root, "${root}/out") == 1u8
+        std.sys.Fs.write("${root}/out/demo.md", Vec.filled<u8>(4096u64, 'x'))?
         assert gen_guide_check(root, "${root}/out") == 1u8
         std.sys.Fs.remove("${root}/out/demo.md")?
         assert gen_guide_check(root, "${root}/out") == 1u8
@@ -172,6 +180,34 @@ test "gen-guide renders includes, skips code links, stages directory, and checks
         assert run_gen_guide(.Some(root.clone()), false, .None) == 2u8
         assert run_gen_guide(.Some(root.clone()), false, .Some("")) == 2u8
         assert run_gen_guide(.Some(root.clone()), true, .Some("")) == 2u8
+
+        // Refuse --out aliasing or landing inside source docs/guide (including via symlink parent).
+        std.sys.Fs.symlink(root, "/g1-link")?
+        assert run_gen_guide(.Some(root.clone()), false, .Some("${root}/docs/guide")) == 2u8
+        assert run_gen_guide(.Some(root.clone()), false, .Some("${root}/docs/guide/sub")) == 2u8
+        assert run_gen_guide(.Some(root.clone()), false, .Some("${root}/docs/guide/missing/..")) == 2u8
+        assert run_gen_guide(.Some(root.clone()), false, .Some("/g1-link/docs/guide")) == 2u8
+        assert !std.sys.Fs.exists("${root}/docs/guide/sub")?
+        assert !std.sys.Fs.exists("${root}/docs/guide/missing")?
+        assert std.sys.Fs.read_text("${root}/docs/guide/demo.md")? == card
+        assert std.sys.Fs.read_text("${root}/docs/guide/topics.tsv")? == topics
+
+        // Exact GUIDE_TOPICS_MAX_BYTES (65,536) boundary and one byte over, plus NUL/sign/overflow.
+        let hdr: str = "demo\t4096\tDemo\tSummary\n# "
+        let pad_len: u64 = GUIDE_TOPICS_MAX_BYTES - hdr.len() - 1u64
+        let pad: str = std.text.from_utf8(Vec.filled<u8>(pad_len, 'a'))?
+        let exact: str = "${hdr}${pad}\n"
+        assert exact.len() == GUIDE_TOPICS_MAX_BYTES
+        guide_test_root("/gb", exact, "demo", "# Demo\n")?
+        assert gen_guide_render("/gb") is .Ok(_)
+        std.sys.Fs.write("/gb/docs/guide/topics.tsv", std.bytes.of_str("${hdr}${pad}a\n"))?
+        assert guide_test_has_error(gen_guide_render("/gb"), "65536")
+        std.sys.Fs.write("/gb/docs/guide/topics.tsv", std.bytes.of_str("demo\t4096\tDemo\tSum\0\n"))?
+        assert guide_test_has_error(gen_guide_render("/gb"), "NUL")
+        std.sys.Fs.write("/gb/docs/guide/topics.tsv", std.bytes.of_str("demo\t+4096\tDemo\tSum\n"))?
+        assert guide_test_has_error(gen_guide_render("/gb"), "invalid max_bytes")
+        std.sys.Fs.write("/gb/docs/guide/topics.tsv", std.bytes.of_str("demo\t18446744073709551616\tDemo\tSum\n"))?
+        assert guide_test_has_error(gen_guide_render("/gb"), "invalid max_bytes")
     }
     assert is_text_doc("share/guide/topics.tsv")
     assert is_text_doc("share/blood/guide/topics.tsv")
@@ -361,7 +397,11 @@ test "gen-guide validates the checked-in docs/guide/ cards" {
             .Err(_) => "",
         }
         assert root != ""
-        assert run_gen_guide(.Some(root), true, .None) == 0u8
+        assert run_gen_guide(.Some(root.clone()), true, .None) == 0u8
+        let cli_src: str = std.sys.Fs.read_text("${root}/compiler/drive/cli_guide.blood")?
+        assert cli_src.contains("GUIDE_TOPICS_MAX_BYTES: u64 = 65_536u64")
+        assert GUIDE_TOPICS_MAX_BYTES == 65_536u64
+        assert GUIDE_TOTAL_CAP <= 131_072u64
     }
 }
 

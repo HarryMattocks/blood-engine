@@ -45,14 +45,12 @@ test "guide: installed POSIX and FHS layouts load cards and take precedence over
     }
 }
 
-test "guide: checkout fallback walks ancestors, expands includes, and rejects traversal/anchors" {
+test "guide: checkout fallback walks ancestors, leaves includes verbatim, and validates registry" {
     provide { std.sys.MemFs } {
         write_guide_file("/repo/compiler/drive/cli_guide.blood", "namespace blood.drive\n")?
         write_guide_file("/repo/pkg/README.md", "- `csv`: CSV\n")?
-        write_guide_file("/repo/docs/guide/topics.tsv", "pkgs\t500\tPkgs\tList\nbad\t500\tBad\tBad\nanc\t500\tAnc\tAnc\nesc\t500\tEsc\tEsc\n")?
-        write_guide_file("/repo/docs/guide/pkgs.md", "# Pkgs\n<!-- include: pkg/README.md -->\n")?
-        write_guide_file("/repo/docs/guide/bad.md", "# Bad\n<!-- include: ../secret.txt -->\n")?
-        write_guide_file("/repo/docs/guide/anc.md", "# Anc\n<!-- include: pkg/README.md#sec -->\n")?
+        write_guide_file("/repo/docs/guide/topics.tsv", "pkgs\t500\tPkgs\tList\nesc\t500\tEsc\tEsc\n")?
+        write_guide_file("/repo/docs/guide/pkgs.md", "# Pkgs\n<!-- include: pkg/README.md -->\n<!-- include: ../secret.txt -->\n")?
         write_guide_file("/repo/docs/guide/esc.md", "# Esc\n\x1b[31mred\n")?
         write_guide_file("/secret.txt", "top-secret\n")?
         std.sys.Fs.make_dir_all("/repo/compiler/drive/sub")?
@@ -60,19 +58,15 @@ test "guide: checkout fallback walks ancestors, expands includes, and rejects tr
 
         let ok = exec_guide_with("pkgs", .Compact, .Some("/empty/bin/blood"), .Some("/repo/compiler/drive/sub"))
         assert ok.code == 0u8
-        assert ok.text == "# Pkgs\n- `csv`: CSV\n"
-
-        let trav = exec_guide_with("bad", .Compact, .Some("/empty/bin/blood"), .Some("/repo"))
-        assert trav.code == 2u8
-        assert !trav.text.contains("top-secret")
-
-        let anc = exec_guide_with("anc", .Compact, .Some("/empty/bin/blood"), .Some("/repo"))
-        assert anc.code == 2u8
-        assert anc.text.contains("anchor includes")
+        assert ok.text == "# Pkgs\n<!-- include: pkg/README.md -->\n<!-- include: ../secret.txt -->\n"
 
         let esc = exec_guide_with("esc", .Compact, .Some("/empty/bin/blood"), .Some("/repo"))
         assert esc.code == 0u8
         assert !esc.text.contains("\x1b")
+
+        write_guide_file("/repo/docs/guide/topics.tsv", "pkgs\t+500\tPkgs\tList\n")?
+        let plus = exec_guide_with("list", .Compact, .Some("/empty/bin/blood"), .Some("/repo"))
+        assert plus.code == 2u8
 
         // Unrelated directory with docs/guide/topics.tsv but no compiler marker is ignored.
         write_guide_file("/other/docs/guide/topics.tsv", "pkgs\t500\tPkgs\tOther\n")?

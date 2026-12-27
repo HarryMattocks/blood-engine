@@ -948,6 +948,25 @@ EOF
 check_select_os r27 "host manifest: editor_drift_tests runs on --os linux" linux HEAD~5 HEAD~4 0 <<'EOF'
 compiler/syntax/editor_drift_tests.blood
 EOF
+grep '^compiler/drive/cli_tests\.blood	' "$tmp/r27.rows" > "$tmp/r27.clirow" || true
+if [ "$(wc -l < "$tmp/r27.clirow" | tr -d ' ')" -eq 1 ]; then
+  printf 'ok   live host manifest lists compiler/drive/cli_tests.blood\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: tools/ci-host-test-inputs.tsv missing compiler/drive/cli_tests.blood row\n' >&2
+  fail=$((fail + 1))
+fi
+init_repo r27g
+put_file r27g compiler/drive/cli_tests.blood 'test "guide" {}'
+put_file r27g docs/guide/topics.tsv 'demo	500	Demo	Summary'
+mkdir -p "$tmp/r27g/tools"
+cp "$tmp/r27.clirow" "$tmp/r27g/tools/ci-host-test-inputs.tsv"
+commit_all r27g base
+put_file r27g docs/guide/foo.md '# Foo'
+commit_all r27g add-card
+check_select_os r27g "host manifest: docs/guide/ card edit selects cli_tests.blood" linux HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli_tests.blood
+EOF
 
 # 28. Folded prefix-family tests stay selected through plain-subfolder ancestors and stop at package boundaries.
 init_repo r28

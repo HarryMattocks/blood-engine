@@ -807,6 +807,23 @@ assert_ok "rejected guide/topics.tsv names leak check" grep -q 'leak check faile
 run_bad "--stage refuses --readme-out inside share-out/guide" sh "$stage" --stage \
     --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
     --share-out "$work/guide-col-share" --readme-out "$work/guide-col-share/guide/README.md"
+mkdir -p "$r_guide/docs/guide" || exit 2
+printf 'keep\t500\tKeep\tOriginal\n' > "$r_guide/docs/guide/topics.tsv" || exit 2
+printf '# Keep uncommitted\n' > "$r_guide/docs/guide/keep.md" || exit 2
+for bad_share in "$r_guide/docs" "$r_guide/docs/." "$r_guide/docs/guide" "$r_guide/releases"; do
+    run_bad "--stage refuses --share-out overlapping source ($bad_share)" sh "$stage" --stage \
+        --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$bad_share" --readme-out "$work/guide-alias/README.md"
+done
+assert_ok "source docs/guide/topics.tsv survives refusal" grep -qF 'Original' "$r_guide/docs/guide/topics.tsv"
+assert_ok "source docs/guide/keep.md survives refusal" grep -qF '# Keep uncommitted' "$r_guide/docs/guide/keep.md"
+assert_false "no nested docs/guide/guide created" test -e "$r_guide/docs/guide/guide"
+mkdir -p "$work/guide-anc/guide" || exit 2
+cp -R "$r_guide" "$work/guide-anc/guide/repo" || exit 2
+run_bad "--stage refuses --share-out whose guide subdir contains --root" sh "$stage" --stage \
+    --root "$work/guide-anc/guide/repo" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-anc" --readme-out "$work/guide-alias/README.md"
+assert_ok "ancestor-overlap repo survives refusal" test -f "$work/guide-anc/guide/repo/docs/guide/keep.md"
 mkdir -p "$work/guide-stale-share/guide" || exit 2
 printf 'stale\n' > "$work/guide-stale-share/guide/old.md" || exit 2
 run_ok "--stage clears stale share-out/guide files" sh "$stage" --stage \

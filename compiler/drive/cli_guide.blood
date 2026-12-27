@@ -164,23 +164,17 @@ priv const GUIDE_OVERVIEW_TITLE: str = "Blood Guide"
 priv const GUIDE_OVERVIEW_SUMMARY: str = "Default overview: minimal package, 5 core laws, workflow, live verbs"
 priv const GUIDE_STD_TITLE: str = "Blood Std"
 priv const GUIDE_STD_SUMMARY: str = "Compact typed everyday std signature card"
+// Mirrors `apps/bdev/skill/guide.blood` (`GUIDE_TOPICS_MAX_BYTES = 65_536`,
+// `GUIDE_TOTAL_CAP = 80_000 <= GUIDE_CARD_MAX_BYTES`). `apps/bdev` builds in a standalone minimal
+// workspace (`std`, `pkg/binfmt`, `pkg/tar`) and shares no guide-owning package with `compiler/`.
 priv const GUIDE_TOPICS_MAX_BYTES: u64 = 65_536u64
 priv const GUIDE_CARD_MAX_BYTES: u64 = 131_072u64
 priv const GUIDE_MARKER_MAX_BYTES: u64 = 262_144u64
-priv const GUIDE_MAX_INCLUDES: u64 = 64u64
 priv const GUIDE_CHECKOUT_MAX_DEPTH: u64 = 6u64
 
 priv struct GuideSource {
     priv dir: blood.host.StageDir
-    priv repo: Option<blood.host.StageDir>
     priv label: str
-}
-
-priv fn guide_close_opt(move dir: Option<blood.host.StageDir>) {
-    match move dir {
-        .Some(d) => blood.host.StageDir.close(move d)
-        .None => ()
-    }
 }
 
 priv fn guide_error_rendered(error: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
@@ -236,6 +230,7 @@ priv fn guide_parse_topics(raw: str, label: str) -> Result<Vec<GuideTopicInfo>, 
         return .Err("invalid guide registry `$label/topics.tsv`: contains CR or NUL")
     }
     let out: Vec<GuideTopicInfo> = []
+    let seen: Set<str> = Set.new<str>()
     let lineno: u64 = 0u64
     for line in raw.split("\n") {
         lineno += 1u64
@@ -248,16 +243,21 @@ priv fn guide_parse_topics(raw: str, label: str) -> Result<Vec<GuideTopicInfo>, 
         let max_raw = fields[1].clone()
         let title = fields[2].clone()
         let summary = fields[3].clone()
-        if !guide_valid_topic_id(id) || guide_has_topic(out.view_of(), id) {
+        if !guide_valid_topic_id(id) || seen.contains(id) {
             return .Err("invalid guide registry `$label/topics.tsv:$lineno`: invalid or duplicate topic id")
         }
-        let max_ok: bool = try { std.num.parse_u64(max_raw)? > 0u64 } catch {
+        let digits_only = max_raw.len() > 0u64
+        for i in 0u64..max_raw.len() {
+            if !std.text.is_ascii_digit(max_raw.byte(i)) { digits_only = false }
+        }
+        let max_ok: bool = digits_only && (try { std.num.parse_u64(max_raw)? > 0u64 } catch {
             std.Malformed { .. } => false
             std.Overflow { .. } => false
-        }
+        })
         if !max_ok || title.len() == 0u64 || summary.len() == 0u64 {
             return .Err("invalid guide registry `$label/topics.tsv:$lineno`: invalid size limit, title, or summary")
         }
+        let _ = seen.insert(id.clone())
         out.push(GuideTopicInfo { id, title, summary })
     }
     .Ok(out)
@@ -336,7 +336,8 @@ priv fn guide_open_checkout(start: str) -> Result<Option<GuideSource>, str> need
                 }
             }
             blood.host.StageDir.close(move docs)
-            return .Ok(.Some(GuideSource { dir: move guide, repo: .Some(move repo), label }))
+            blood.host.StageDir.close(move repo)
+            return .Ok(.Some(GuideSource { dir: move guide, label }))
         }
         blood.host.StageDir.close(move repo)
         let .Some(next) = guide_parent_dir(cur) else { break }
@@ -358,7 +359,7 @@ priv fn guide_open_source(exe_path: Option<str>, checkout_start: Option<str>) ->
         for cand in cands {
             looked.push(cand.display.clone())
             match move probe_share_candidate(cand, "installed guide", ownership) {
-                .Found(d) => return .Ok(GuideSource { dir: move d, repo: .None, label: cand.display.clone() })
+                .Found(d) => return .Ok(GuideSource { dir: move d, label: cand.display.clone() })
                 .Absent => ()
                 .Failed { kind, at_base, msg } => {
                     if !(at_base && (kind is .InsecurePermissions)) { return .Err(msg) }
@@ -386,78 +387,6 @@ priv fn guide_open_source(exe_path: Option<str>, checkout_start: Option<str>) ->
     .Err("no installed guide directory found${where_looked}; reinstall Blood from a release archive or run from a Blood source checkout")
 }
 
-priv fn guide_read_repo_rel(repo: blood.host.StageDir, rel: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
-    if rel.len() == 0u64 || rel.starts_with("/") || rel.ends_with("/") || rel.contains("\\") || rel.contains(":") {
-        return .Err("invalid include target `$rel`")
-    }
-    let segs = rel.split("/")
-    for seg in segs {
-        if !blood.host.StageDir.is_valid_leaf_in(.Posix, seg)
-            || !blood.host.StageDir.is_valid_leaf_in(.Windows, seg)
-        {
-            return .Err("invalid include target `$rel`")
-        }
-    }
-    let last = segs[segs.len() - 1u64].clone()
-    if segs.len() == 1u64 {
-        return guide_read_utf8(repo, last, max_bytes, rel)
-    }
-    let any = blood.host.StageDir.OpenOptions {}
-    let cur = match move (try repo.open_child(segs[0], any)) {
-        .Ok(d) => d
-        .Err(err) => return .Err("cannot include `$rel`: ${fs_error_reason(err.kind)}")
-    }
-    for i in 1u64..(segs.len() - 1u64) {
-        let next = match move (try cur.open_child(segs[i], any)) {
-            .Ok(d) => d
-            .Err(err) => {
-                blood.host.StageDir.close(move cur)
-                return .Err("cannot include `$rel`: ${fs_error_reason(err.kind)}")
-            }
-        }
-        blood.host.StageDir.close(move cur)
-        cur = move next
-    }
-    let res = guide_read_utf8(cur, last, max_bytes, rel)
-    blood.host.StageDir.close(move cur)
-    res
-}
-
-/// Expand whole-file `<!-- include: path -->` lines when reading an unstaged source-checkout card.
-/// Installed `share/guide/` cards are already expanded by `bdev gen-guide`.
-priv fn guide_expand_includes(repo: blood.host.StageDir, card_label: str, text: str) -> Result<str, str> needs { std.sys.Fs } {
-    let remaining: u64 = GUIDE_CARD_MAX_BYTES
-    let count: u64 = 0u64
-    let lines = text.split("\n")
-    let out: Vec<str> = Vec.with_capacity(lines.len())
-    for raw in lines {
-        let t = raw.trim()
-        if t.len() >= 18u64 && t.starts_with("<!-- include: ") && t.ends_with(" -->") {
-            let target = t[14u64..t.len() - 4u64].trim()
-            if count >= GUIDE_MAX_INCLUDES {
-                return .Err("cannot expand `$card_label`: exceeds ${GUIDE_MAX_INCLUDES} includes")
-            }
-            count += 1u64
-            if target.contains("#") {
-                return .Err("cannot include `$target` in `$card_label`: anchor includes require staged guide cards")
-            }
-            let inc = match guide_read_repo_rel(repo, target, remaining) {
-                .Ok(s) => s
-                .Err(msg) => return .Err("in `$card_label`: $msg")
-            }
-            if inc.len() > remaining {
-                return .Err("cannot expand `$card_label`: include `$target` exceeds byte limit")
-            }
-            remaining -= inc.len()
-            let piece = if inc.ends_with("\n") { inc[0u64..inc.len() - 1u64].clone() } else { inc }
-            out.push(move piece)
-        } else {
-            out.push(raw.clone())
-        }
-    }
-    .Ok(std.text.join(out, "\n"))
-}
-
 priv fn exec_guide_with(
     topic: str,
     fmt: blood.diag.RenderFormat,
@@ -471,26 +400,17 @@ priv fn exec_guide_with(
         .Ok(s) => s
         .Err(msg) => return guide_error_rendered(msg, fmt)
     }
-    let GuideSource { dir, repo, label } = move src
+    let GuideSource { dir, label } = move src
+    defer blood.host.StageDir.close(move dir)
     let topics_raw = match guide_read_utf8(dir, "topics.tsv", GUIDE_TOPICS_MAX_BYTES, "$label/topics.tsv") {
         .Ok(s) => s
-        .Err(msg) => {
-            blood.host.StageDir.close(move dir)
-            guide_close_opt(move repo)
-            return guide_error_rendered(msg, fmt)
-        }
+        .Err(msg) => return guide_error_rendered(msg, fmt)
     }
     let card_topics = match guide_parse_topics(topics_raw, label) {
         .Ok(v) => v
-        .Err(msg) => {
-            blood.host.StageDir.close(move dir)
-            guide_close_opt(move repo)
-            return guide_error_rendered(msg, fmt)
-        }
+        .Err(msg) => return guide_error_rendered(msg, fmt)
     }
     if topic == "list" {
-        blood.host.StageDir.close(move dir)
-        guide_close_opt(move repo)
         let topics: Vec<GuideTopicInfo> = Vec.with_capacity(card_topics.len() + 2u64)
         topics.push(GuideTopicInfo { id: "overview", title: GUIDE_OVERVIEW_TITLE, summary: GUIDE_OVERVIEW_SUMMARY })
         topics.push(GuideTopicInfo { id: "std", title: GUIDE_STD_TITLE, summary: GUIDE_STD_SUMMARY })
@@ -501,31 +421,13 @@ priv fn exec_guide_with(
         }
         return guide_rendered_text(guide_sanitize_lines(text), fmt)
     }
-    if !guide_valid_topic_id(topic) || !guide_has_topic(card_topics.view_of(), topic) {
-        blood.host.StageDir.close(move dir)
-        guide_close_opt(move repo)
+    if !guide_has_topic(card_topics.view_of(), topic) {
         return guide_unknown_topic(topic, fmt)
     }
     let card_label = "$label/${topic}.md"
-    let raw_res = guide_read_utf8(dir, "${topic}.md", GUIDE_CARD_MAX_BYTES, card_label)
-    blood.host.StageDir.close(move dir)
-    let raw = match raw_res {
+    let text = match guide_read_utf8(dir, "${topic}.md", GUIDE_CARD_MAX_BYTES, card_label) {
         .Ok(s) => s
-        .Err(msg) => {
-            guide_close_opt(move repo)
-            return guide_error_rendered(msg, fmt)
-        }
-    }
-    let text = match move repo {
-        .Some(r) => {
-            let expanded = guide_expand_includes(r, card_label, raw)
-            blood.host.StageDir.close(move r)
-            match expanded {
-                .Ok(s) => s
-                .Err(msg) => return guide_error_rendered(msg, fmt)
-            }
-        }
-        .None => raw
+        .Err(msg) => return guide_error_rendered(msg, fmt)
     }
     if fmt is blood.diag.RenderFormat.Json {
         return blood.diag.Rendered.json(GuideStdJson { topic: topic.clone(), text }, 0u8)
@@ -535,7 +437,8 @@ priv fn exec_guide_with(
 
 /// Execute `blood guide [topic|list]` (`StorePolicy.NoStore`).
 /// `overview` and `std` stay in memory with no filesystem reads; `list` and topic cards load from
-/// the installed `share/guide/` directory (or a Blood source checkout when uninstalled).
+/// the installed `share/guide/` directory (or verbatim from a Blood source checkout's `docs/guide/`
+/// when uninstalled; `<!-- include: ... -->` expansion is owned solely by `bdev gen-guide`).
 pub fn exec_guide(topic: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
     if topic == "" || topic == "overview" {
         let text = guide_text()

@@ -4150,8 +4150,8 @@ AWK
     fi
 fi
 
-# 18. docs drift: retired terms, size caps, unlisted pages, guide code that CI doesn't compile, a stale
-#     built-in guide, and packages missing from the list. A new page needs a cap and a link, so adding
+# 18. docs drift: retired terms, size caps, unlisted pages, guide code that CI doesn't compile, an
+#     invalid guide registry, and packages missing from the list. A new page needs a cap and a link, so adding
 #     one is a choice.
 if [ -f docs/README.md ]; then
     git -c core.quotepath=false ls-files -- AGENTS.md pkg/README.md ':(glob)docs/*.md' \
@@ -4177,6 +4177,14 @@ if [ -f docs/README.md ]; then
         printf 'docs/README.md: no tracked docs pages found\n' >> "$tmp/drift_fail" || exit 2
     fi
     if [ ! -s "$tmp/drift_fail" ]; then
+        topics_bytes=$(wc -c < docs/guide/topics.tsv | tr -d '[:space:]') || exit 2
+        if [ "$topics_bytes" -gt 65536 ]; then
+            printf 'docs/guide/topics.tsv: %s bytes (cap 65536)\n' "$topics_bytes" >> "$tmp/drift_fail" || exit 2
+        fi
+        topics_nonul=$(LC_ALL=C tr -d '\000' < docs/guide/topics.tsv | wc -c | tr -d '[:space:]') || exit 2
+        if [ "$topics_nonul" -ne "$topics_bytes" ]; then
+            printf 'docs/guide/topics.tsv: contains NUL byte\n' >> "$tmp/drift_fail" || exit 2
+        fi
         # `bytes` for each page, then the files each page is compared with, then the pages.
         wc -c -- "$@" </dev/null | LC_ALL=C awk '
             function trim(s) { gsub(/^[ \t]+|[ \t\r]+$/, "", s); return s }
@@ -4231,7 +4239,8 @@ if [ -f docs/README.md ]; then
                 } else if (row[1] in seen_topic) {
                     print FILENAME ":" FNR ": duplicate topic id \047" row[1] "\047"; bad = 1
                 }
-                if (row[2] !~ /^[0-9]+$/ || row[2] !~ /[1-9]/) {
+                cap_s = row[2]; sub(/^0+/, "", cap_s)
+                if (row[2] !~ /^[0-9]+$/ || cap_s == "" || length(cap_s) > 20 || (length(cap_s) == 20 && ("x" cap_s) > "x18446744073709551615")) {
                     print FILENAME ":" FNR ": invalid max_bytes \047" row[2] "\047"; bad = 1
                 }
                 if (row[3] == "" || row[4] == "") {
@@ -4246,11 +4255,19 @@ if [ -f docs/README.md ]; then
                 fence = ""; text = ""
             }
             !card { check_retired($0, FNR); next }
-            /^[ \t]*<!-- include: [^ ]+ -->[ \t]*$/ {
+            /^[ \t\f\r]*<!-- include: .* -->[ \t\f\r]*$/ {
                 check_retired($0, FNR)
-                while ((got = (getline line < $3)) > 0) scan(line, FNR)
-                if (got < 0) print page ":" FNR ": cannot include " $3
-                close($3)
+                inc = $0
+                sub(/^[ \t\f\r]+/, "", inc); sub(/[ \t\f\r]+$/, "", inc)
+                inc = substr(inc, 15, length(inc) - 18)
+                sub(/^[ \t\f\r]+/, "", inc); sub(/[ \t\f\r]+$/, "", inc)
+                if (inc == "" || inc == "-" || index(inc, "#") > 0) {
+                    print page ":" FNR ": cannot include " inc
+                    next
+                }
+                while ((got = (getline line < inc)) > 0) scan(line, FNR)
+                if (got < 0) print page ":" FNR ": cannot include " inc
+                close(inc)
                 next
             }
             { scan($0, FNR) }

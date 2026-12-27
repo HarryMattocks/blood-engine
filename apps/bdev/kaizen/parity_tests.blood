@@ -1384,7 +1384,7 @@ test "bdev.kaizen check 18 checks guide fences, includes, topics.tsv, packages, 
         assert t4.out.contains("compiler/drive/guide_data.blood: retired generated file; delete it\n")
 
         pt_drift_reset(root)?
-        pt_write("${root}/docs/guide/topics.tsv", "x\t110\tX\nBad\t0\t\t\nstd\t10\tS\tS\nx\t110\tX\tOk\nx\t110\tX\tDup\n")?
+        pt_write("${root}/docs/guide/topics.tsv", "x\t110\tX\nBad\t0\t\t\nstd\t10\tS\tS\nx\t110\tX\tOk\nx\t110\tX\tDup\nbig\t18446744073709551616\tB\tB\nplus\t+10\tP\tP\n")?
         let t5: KaizenTally = kaizen_tally()
         assert kaizen_check_docs_drift(mut t5, root) is .Some(_)
         assert t5.failed == 1u64
@@ -1394,6 +1394,8 @@ test "bdev.kaizen check 18 checks guide fences, includes, topics.tsv, packages, 
         assert t5.out.contains("docs/guide/topics.tsv:2: empty title or summary for 'Bad'\n")
         assert t5.out.contains("docs/guide/topics.tsv:3: reserved topic id 'std'\n")
         assert t5.out.contains("docs/guide/topics.tsv:5: duplicate topic id 'x'\n")
+        assert t5.out.contains("docs/guide/topics.tsv:6: invalid max_bytes '18446744073709551616'\n")
+        assert t5.out.contains("docs/guide/topics.tsv:7: invalid max_bytes '+10'\n")
 
         pt_drift_reset(root)?
         pt_write("${root}/docs/guide/x.md", "# X\n<!-- include: docs/a.md -->\n\"#\n")?
@@ -1407,6 +1409,16 @@ test "bdev.kaizen check 18 checks guide fences, includes, topics.tsv, packages, 
         let t10: KaizenTally = kaizen_tally()
         assert kaizen_check_docs_drift(mut t10, root) is .Some(_)
         assert t10.out.contains("docs/guide/x.md:3: this code is not in docs/guide/examples_tests.blood or pkg/ui/app/guide_tests.blood\n")
+        pt_write("${root}/docs/example.txt", "```blood\nfn two() {}\n```\n")?
+        pt_write("${root}/docs/guide/x.md", "# X\n<!-- include:  docs/example.txt -->\n")?
+        let t10b: KaizenTally = kaizen_tally()
+        assert kaizen_check_docs_drift(mut t10b, root) is .Some(_)
+        assert t10b.out.contains("docs/guide/x.md:2: this code is not in docs/guide/examples_tests.blood or pkg/ui/app/guide_tests.blood\n")
+        pt_write("${root}/docs/a.md#sec", "decoy\n")?
+        pt_write("${root}/docs/guide/x.md", "# X\n<!-- include: docs/a.md#sec -->\n")?
+        let t10c: KaizenTally = kaizen_tally()
+        assert kaizen_check_docs_drift(mut t10c, root) is .Some(_)
+        assert t10c.out.contains("docs/guide/x.md:2: cannot include docs/a.md#sec\n")
         pt_write("${root}/docs/guide/x.md", "# X\n<!-- include: docs/none.md -->\n")?
         let t11: KaizenTally = kaizen_tally()
         assert kaizen_check_docs_drift(mut t11, root) is .Some(_)

@@ -3600,13 +3600,21 @@ printf '// retired\n' > "$repo/compiler/drive/guide_data.blood"
 expect_fail_grep "Check #18 rejects retired guide_data.blood" "compiler/drive/guide_data.blood: retired generated file; delete it" --strict
 
 drift_repo
-printf 'x\t110\tX\nBad\t0\t\t\nstd\t10\tS\tS\nx\t110\tX\tOk\nx\t110\tX\tDup\n' > "$repo/docs/guide/topics.tsv"
+printf 'x\t110\tX\nBad\t0\t\t\nstd\t10\tS\tS\nx\t110\tX\tOk\nx\t110\tX\tDup\nbig\t18446744073709551616\tB\tB\nplus\t+10\tP\tP\n' > "$repo/docs/guide/topics.tsv"
 expect_fail_grep "Check #18 flags wrong topics.tsv field count" "docs/guide/topics.tsv:1: expected 4 tab-separated fields" --strict
 expect_fail_grep "Check #18 flags invalid topic id" "docs/guide/topics.tsv:2: invalid topic id 'Bad'" --strict
 expect_fail_grep "Check #18 flags invalid max_bytes" "docs/guide/topics.tsv:2: invalid max_bytes '0'" --strict
 expect_fail_grep "Check #18 flags empty title/summary" "docs/guide/topics.tsv:2: empty title or summary for 'Bad'" --strict
 expect_fail_grep "Check #18 flags reserved topic id" "docs/guide/topics.tsv:3: reserved topic id 'std'" --strict
 expect_fail_grep "Check #18 flags duplicate topic id" "docs/guide/topics.tsv:5: duplicate topic id 'x'" --strict
+expect_fail_grep "Check #18 flags overflowing max_bytes" "docs/guide/topics.tsv:6: invalid max_bytes '18446744073709551616'" --strict
+expect_fail_grep "Check #18 flags signed max_bytes" "docs/guide/topics.tsv:7: invalid max_bytes '+10'" --strict
+
+drift_repo
+{ printf 'x\t110\tX\tAll about x\n# '; awk 'BEGIN { for (i = 0; i < 65513; i++) printf "a"; printf "\n" }'; } > "$repo/docs/guide/topics.tsv"
+expect_ok "Check #18 accepts 65536-byte topics.tsv" --strict
+printf '#' >> "$repo/docs/guide/topics.tsv"
+expect_fail_grep "Check #18 rejects 65537-byte topics.tsv" "docs/guide/topics.tsv: 65537 bytes (cap 65536)" --strict
 
 drift_repo
 printf '# X\n<!-- include: docs/a.md -->\n"#\n' > "$repo/docs/guide/x.md"
@@ -3614,6 +3622,12 @@ expect_ok "Check #18 follows an include" --strict
 printf '# X\n\n```blood\n<!-- include: docs/code.txt -->\n```\n' > "$repo/docs/guide/x.md"
 printf 'fn two() {}\n' > "$repo/docs/code.txt"
 expect_fail_grep "Check #18 reads included code" "docs/guide/x.md:3: $drift_code" --strict
+printf '```blood\nfn two() {}\n```\n' > "$repo/docs/example.txt"
+printf '# X\n<!-- include:  docs/example.txt -->\n' > "$repo/docs/guide/x.md"
+expect_fail_grep "Check #18 reads two-space include directive" "docs/guide/x.md:2: $drift_code" --strict
+printf 'decoy\n' > "$repo/docs/a.md#sec"
+printf '# X\n<!-- include: docs/a.md#sec -->\n' > "$repo/docs/guide/x.md"
+expect_fail_grep "Check #18 rejects anchored include directive" "docs/guide/x.md:2: cannot include docs/a.md#sec" --strict
 printf '# X\n<!-- include: docs/none.md -->\n' > "$repo/docs/guide/x.md"
 expect_fail_grep "Check #18 flags an include it can't read" "docs/guide/x.md:2: cannot include docs/none.md" --strict
 

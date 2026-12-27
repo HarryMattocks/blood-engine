@@ -147,22 +147,6 @@ priv fn dd_retired_term(line: str) -> Option<str> {
     .None
 }
 
-/// The include target when `line` matches `^[ \t]*<!-- include: [^ ]+ -->[ \t]*$`.
-priv fn dd_include_target(line: str) -> Option<str> {
-    let t: str = dd_trim_sp(line)
-    if !t.starts_with("<!-- include: ") || !t.ends_with(" -->") { return .None }
-    let n: u64 = t.len()
-    if n <= 18u64 { return .None }
-    let inner: str = t[14u64..n - 4u64].clone()
-    if inner.len() == 0u64 || inner.contains(" ") { return .None }
-    let b: [u8] = inner
-    let i: u64 = 0u64
-    while i < b.len() && b[i] == '\t' { i += 1u64 }
-    if i == b.len() { return .Some("-->") }
-    let j: u64 = i
-    while j < b.len() && b[j] != '\t' { j += 1u64 }
-    .Some(inner[i..j].clone())
-}
 
 priv enum DdIncludeError {
     InvalidPath,
@@ -490,56 +474,16 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
         dd_append_code(examples_text, mut code)
         dd_append_code(guide_tests_text, mut code)
         let haystack: str = "\n${code}"
-        let seen_topics: Set<str> = Set.new<str>()
-        let tfnr: u64 = 0u64
-        for line in kaizen_raw_lines(topics_text) {
-            tfnr += 1u64
-            if line.contains("\r") {
-                fails.push("docs/guide/topics.tsv:${tfnr}: contains carriage return")
-                continue
-            }
-            if line.len() == 0u64 || line.starts_with("#") { continue }
-            let row: Vec<str> = line.split("\t")
-            if row.len() != 4u64 {
-                fails.push("docs/guide/topics.tsv:${tfnr}: expected 4 tab-separated fields")
-                continue
-            }
-            let id: str = row[0].clone()
-            let cap_s: str = row[1].clone()
-            let title: str = row[2].clone()
-            let summary: str = row[3].clone()
-            let esc_id: str = kaizen_llvm_exit_escape_path(id)
-            let bad: bool = false
-            if !guide_valid_id(id) {
-                fails.push("docs/guide/topics.tsv:${tfnr}: invalid topic id '${esc_id}'")
-                bad = true
-            } else if guide_is_reserved_id(id) {
-                fails.push("docs/guide/topics.tsv:${tfnr}: reserved topic id '${esc_id}'")
-                bad = true
-            } else if seen_topics.contains(id) {
-                fails.push("docs/guide/topics.tsv:${tfnr}: duplicate topic id '${esc_id}'")
-                bad = true
-            }
-            let cap_digits: bool = cap_s.len() > 0u64
-            let cap_nonzero: bool = false
-            for i in 0u64..cap_s.len() {
-                let c: u8 = cap_s.byte(i)
-                if c < '0' || c > '9' { cap_digits = false }
-                else if c != '0' { cap_nonzero = true }
-            }
-            if !cap_digits || !cap_nonzero {
-                let esc_cap: str = kaizen_llvm_exit_escape_path(cap_s)
-                fails.push("docs/guide/topics.tsv:${tfnr}: invalid max_bytes '${esc_cap}'")
-                bad = true
-            }
-            if title.len() == 0u64 || summary.len() == 0u64 {
-                fails.push("docs/guide/topics.tsv:${tfnr}: empty title or summary for '${esc_id}'")
-                bad = true
-            }
-            if bad { continue }
-            let _ = seen_topics.insert(id.clone())
-            let key: str = "docs/guide/${id}.md"
-            caps.insert_str_view(key, dd_parse_cap(cap_s))
+        if topics_text.len() > GUIDE_TOPICS_MAX_BYTES {
+            fails.push("docs/guide/topics.tsv: ${topics_text.len()} bytes (cap ${GUIDE_TOPICS_MAX_BYTES})")
+        }
+        if topics_text.contains("\0") {
+            fails.push("docs/guide/topics.tsv: contains NUL byte")
+        }
+        let topic_rows: Vec<GuideRow> = guide_parse_topics(topics_text, "docs/guide/topics.tsv", mut fails)
+        for row in topic_rows {
+            let key: str = "docs/guide/${row.id}.md"
+            caps.insert_str_view(key, row.max_bytes)
         }
         for pg in pages {
             let pg_path: str = pg.path.clone()
@@ -557,9 +501,9 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
                     dd_check_retired(esc_page, line, fnr, mut fails)
                     continue
                 }
-                if dd_include_target(line) is .Some(target) {
+                if guide_parse_include_target(line) is .Some(target) {
                     dd_check_retired(esc_page, line, fnr, mut fails)
-                    let included: Option<str> = if include_count < max_includes_per_card {
+                    let included: Option<str> = if target.len() > 0u64 && !target.contains("#") && include_count < max_includes_per_card {
                         include_count += 1u64
                         dd_read_include_budgeted(root, target, mut include_remaining)
                     } else {

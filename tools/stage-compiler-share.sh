@@ -1030,6 +1030,38 @@ reject_stage_output_collisions() {
     done
 }
 
+reject_stage_source_collisions() {
+    _rssc_base=${1%/}
+    _rssc_root=$2
+    _rssc_cwd=$3
+    _rssc_label=$4
+    _rssc_root_cmp=$(stage_cmp_path "$_rssc_root" "$_rssc_cwd") || die "cannot normalize root path"
+    _rssc_root_ns=${_rssc_root_cmp%/}
+    for _rssc_rel in docs/guide skills/blood releases/migrations; do
+        _rssc_src="$_rssc_root_ns/$_rssc_rel"
+        _rssc_src_phys=
+        if [ -d "$_rssc_root/$_rssc_rel" ]; then
+            _rssc_real=$(cd_phys "$_rssc_root/$_rssc_rel") || die "cannot resolve source directory: $_rssc_root/$_rssc_rel"
+            _rssc_src_phys=$(stage_cmp_path "$_rssc_real" "$_rssc_cwd") || die "cannot normalize source directory: $_rssc_root/$_rssc_rel"
+            _rssc_src_phys=${_rssc_src_phys%/}
+        fi
+        for _rssc_sub in skill migrations guide; do
+            _rssc_out="$_rssc_base/$_rssc_sub"
+            for _rssc_cand in "$_rssc_src" "$_rssc_src_phys"; do
+                [ -n "$_rssc_cand" ] || continue
+                case $_rssc_out in
+                    "$_rssc_cand"|"$_rssc_cand/"*)
+                        die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_label" ;;
+                esac
+                case $_rssc_cand in
+                    "$_rssc_out/"*)
+                        die "refusing share-out overlapping source directory $_rssc_rel: $_rssc_label" ;;
+                esac
+            done
+        done
+    done
+}
+
 mode_stage() {
     _root=
     _version=
@@ -1224,6 +1256,7 @@ mode_stage() {
     _cwd_phys=$(pwd -P 2>/dev/null || pwd)
     _share_cmp=$(stage_cmp_path "$_share_raw" "$_cwd_phys") || die "cannot normalize share-out path"
     reject_stage_output_collisions "$_share_cmp" "$_cwd_phys" "$_readme_out" "$_upgrade_out" "$_diff_out" "$_sigs_tar_out"
+    reject_stage_source_collisions "$_share_cmp" "$_root" "$_cwd_phys" "$_share_raw"
     mkdir -p -- "$_share_raw" || die "cannot create share-out directory"
     share_out=$(cd_phys "$_share_raw") || die "cannot resolve share-out directory"
     refuse_root_dir "$share_out"
@@ -1232,6 +1265,7 @@ mode_stage() {
 
     _share_phys=$(stage_cmp_path "$share_out" "$_cwd_phys") || die "cannot normalize share-out path"
     reject_stage_output_collisions "$_share_phys" "$_cwd_phys" "$_readme_out" "$_upgrade_out" "$_diff_out" "$_sigs_tar_out"
+    reject_stage_source_collisions "$_share_phys" "$_root" "$_cwd_phys" "$_share_raw"
 
     make_work
     rm -rf -- "$share_out/skill" "$share_out/migrations" "$share_out/guide" || die "cannot clear share-out"
@@ -1404,7 +1438,9 @@ mode_stage() {
         [ -s "$_gp" ] || die "staged guide file is empty: $_gp"
         file_has_no_nul "$_gp" || die "staged guide file contains NUL bytes: $_gp"
         _gp_bdev=$(to_bdev_path "$_gp") || die "cannot convert path for bdev"
-        "$bdev" release-diff --check "$_gp_bdev" --max-bytes 16777216 || die "leak check failed for $_gp"
+        _gmax=131072
+        if [ "$_gname" = "topics.tsv" ]; then _gmax=65536; fi
+        "$bdev" release-diff --check "$_gp_bdev" --max-bytes "$_gmax" || die "leak check failed for $_gp"
     done < "$work/guide-entries"
     [ "$_guide_cards" -gt 0 ] || die "staged guide contains no topic cards"
 
