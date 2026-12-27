@@ -290,16 +290,43 @@ test "checker blocker_walk caches closed non-generic rows and skips zero-arg imp
     })
     let s_hvar = fx_sig([.Variant { slot: sp(0), variant: 1 }],
         .Struct { origin: orig(14), ownership: .Affine, fields: [fld("v", t0)] })
+    // 15: Box2<T>, 16: TP { Box<(TA, ())> }, 17: TQ { Box2<(TA, ())> },
+    // 18: TA { 17x((), ()), TP, TQ, Lin }, 19: TS1 { Box<(Shell10, ())> },
+    // 20: TS2 { Box2<(Shell10, ())> }, 21: TWrap { 18x((), ()), TS1, TS2 }.
+    let t2: blood.TyId = blood.Ordinal.of(2)
+    let t3: blood.TyId = blood.Ordinal.of(3)
+    let t4: blood.TyId = blood.Ordinal.of(4)
+    let s_box2 = fx_sig([.Param { index: 0 }],
+        .Struct { origin: orig(15), ownership: .Copy, fields: [fld("x", t0)] })
+    s_box2.generics = [blood.SigGeneric { bounds: [] }]
+    let mk_pair_wrap: fn(u64) -> blood.Sig = { id =>
+        fx_sig([.Unit, .Named { slot: blood.SlotPath { slots: [0] }, args: [] },
+            .Tuple { items: [blood.Ordinal.of(1), blood.Ordinal.of(0)] },
+            .Named { slot: blood.SlotPath { slots: [1] }, args: [blood.Ordinal.of(2)] }],
+            .Struct { origin: blood.NominalOrigin { a: 77, b: id }, ownership: .Affine,
+                fields: [blood.SigField { name: "g", ty: blood.Ordinal.of(3), has_default: false, private: false }] })
+    }
+    let ta_fields: Vec<blood.SigField> = [blood.SigField { name: "t${k}", ty: t1, has_default: false, private: false } for k in 0..(TY_SAME_INLINE_STEPS + 1)]
+    ta_fields.push(fld("p", t2)); ta_fields.push(fld("q", t3)); ta_fields.push(fld("l", t4))
+    let s_ta = fx_sig([.Unit, .Tuple { items: [t0, t0] }, .Named { slot: sp(0), args: [] }, .Named { slot: sp(1), args: [] }, .Named { slot: sp(2), args: [] }],
+        .Struct { origin: orig(18), ownership: .Affine, fields: ta_fields })
+    let tw_fields: Vec<blood.SigField> = [blood.SigField { name: "t${k}", ty: t1, has_default: false, private: false } for k in 0..(TY_SAME_INLINE_STEPS + 2)]
+    tw_fields.push(fld("a", t2)); tw_fields.push(fld("b", t3))
+    let s_twrap = fx_sig([.Unit, .Tuple { items: [t0, t0] }, .Named { slot: sp(0), args: [] }, .Named { slot: sp(1), args: [] }],
+        .Struct { origin: orig(21), ownership: .Affine, fields: tw_fields })
 
-    let n = 15u64
+    let n = 22u64
     let sigs = blood.Sigs {
         slot: [i.to_u32() for i in 0..n],
         defs: [fx_hash(100 + i) for i in 0..n],
-        sigs: [s_lin, s_aff, s_bada, s_badb, s_sh, s_ca, s_cb, s_e, s_box, s_mid, s_outer, s_fwd, s_arity, s_vare, s_hvar],
+        sigs: [s_lin, s_aff, s_bada, s_badb, s_sh, s_ca, s_cb, s_e, s_box, s_mid, s_outer, s_fwd, s_arity, s_vare, s_hvar,
+            s_box2, mk_pair_wrap(16), mk_pair_wrap(17), s_ta, mk_pair_wrap(19), mk_pair_wrap(20), s_twrap],
         edges: [
             [], [], [.Some(3), .Some(0)], [.Some(2)], [],
             [.Some(6), .Some(4)], [.Some(5)], [.Some(6)], [],
             [.Some(1), .Some(8)], [.Some(9), .Some(1)], [], [.Some(8)], [.Some(1)], [.Some(13)],
+            [], [.Some(18), .Some(8)], [.Some(18), .Some(15)], [.Some(16), .Some(17), .Some(0)],
+            [.Some(4), .Some(8)], [.Some(4), .Some(15)], [.Some(19), .Some(20)],
         ],
     }
     sigs.shells = Vec.filled(n, Option<blood.ShellValue>.None)
@@ -308,7 +335,7 @@ test "checker blocker_walk caches closed non-generic rows and skips zero-arg imp
     let s = fx_state(env)
     let tys: Vec<blood.TyId> = []
     for i in 0..n {
-        if i == 8 { tys.push(ty(mut s, .Unit, at)?) }
+        if i == 8 || i == 15 { tys.push(ty(mut s, .Unit, at)?) }
         else { tys.push(ty(mut s, .Named { slot: sp(i.to_u16()), args: [] }, at)?) }
     }
 
@@ -367,4 +394,15 @@ test "checker blocker_walk caches closed non-generic rows and skips zero-arg imp
     assert try { let _ = call_type_blocker(env, mut s, tys[12], .Discardable, at)?; false } catch {
         blood.Unsupported { feature, .. } => feature is .Generics
     }
+
+    // 6. Tuple-memo hits past TY_SAME_INLINE_STEPS replay both open-ancestor min_fid and height.
+    //    TA fails on Lin after TP clears (TA, ()) and TQ hits it via Box2; TQ must stay uncached.
+    assert call_type_blocker(env, mut s, tys[18], .Discardable, at)? is .Some
+    assert blocker_cache_get(s, 17, .Discardable) == 0 && blocker_cache_get(s, 18, .Discardable) == 0
+    assert call_type_blocker(env, mut s, tys[17], .Discardable, at)? is .Some
+    //    Closed tuple (Shell10, ()) hit in TS2 preserves height 13 (TS2 + Box2 + Shell10), and
+    //    TWrap (which also hits the same-frame tuple memo on field 17) caches with height 14.
+    assert call_type_blocker(env, mut s, tys[21], .Discardable, at)? is .None
+    assert blocker_cache_get(s, 21, .Discardable) == 13
+    assert blocker_cache_get(s, 22, .Discardable) == 14
 }
