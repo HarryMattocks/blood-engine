@@ -2344,6 +2344,64 @@ test "monotone add bound and sub/scaled bridges keep exact proofs and skip dead 
     let b2 = 2u64
     let m2 = vb_sub_sym_i2_ok(fdn, 40u64, rels_b1, hits_b1, a2, 0, mut b2, mut sc_dn, mut sy1)
     assert m2 == 15u64 && b2 == 1u64 && sc_dn.sssp_tick - tk1 == 2u64
+    // Sink accounting in vb_sub_sym_i2_ok must not depend on cached sssp_adj_ver residency.
+    let fdet = FlowFacts.new()
+    let um = std.u64.MAX
+    let u_full = Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: um })
+    let u_half = Option.Some(Span.Unsigned { bits: 64, lo: 0, hi: um / 2u64 })
+    for _i in 0u64..100u64 { fdet.spans.push(u_full) }
+    fdet.spans[0] = u_half
+    let t_det = Aff { root: 0u32, offset: 0, scale: 2 }
+    let d0 = Aff { root: 10u32, offset: 0, scale: 1 }
+    FlowFacts.add_sub_rel(mut fdet, 10u32, a1, Aff { root: 11u32, offset: 0, scale: 1 })
+    FlowFacts.add_sub_rel(mut fdet, 12u32, a2, Aff { root: 13u32, offset: 0, scale: 1 })
+    for i: u32 in 2u32..34u32 {
+        let di = 10u32 + i * 2u32
+        let ri = di + 1u32
+        fdet.spans[ri.to_u64()] = u_half
+        let ci = if i < 4u32 { a2 } else { a3 }
+        FlowFacts.add_sub_rel(mut fdet, di, ci, Aff { root: ri, offset: 0, scale: 2 })
+        FlowFacts.add_edge(mut fdet, ri, 0u32, 0, 0, BoundKind.Inclusive)
+    }
+    FlowFacts.add_edge(mut fdet, 10u32, 12u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut fdet, 2u32, 3u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut fdet, 76u32, 13u32, 0, 0, BoundKind.Inclusive)
+    assert fdet.edges.len() >= DENSE_SPFA_MIN_EDGES && diff_edges_overflow_free(fdet.edges)
+    let sc_warm = DiffScratch {}
+    assert facts_diff_bound(fdet, 10u32, 0u32, mut sc_warm) is .None
+    assert sc_warm.sssp_adj_ver == sc_warm.sssp_ver && kct_count_src(sc_warm, 10u32) == 1u64
+    let sc_cold = DiffScratch {}
+    assert facts_diff_bound(fdet, 10u32, 0u32, mut sc_cold) is .None
+    let _ = diff_build_adj(100u64, [], mut sc_cold)
+    assert sc_cold.sssp_adj_ver == 0u64 && kct_count_src(sc_cold, 10u32) == 1u64
+    // Budget-boundary verdict (126 main-loop queries after lhs_hits + root-2 charge; 1 is a sink).
+    assert vb_proves_via_sub_sym(mut sc_warm, fdet, d0, um, 0, t_det, 0)
+    assert vb_proves_via_sub_sym(mut sc_cold, fdet, d0, um, 0, t_det, 0)
+    // Direct mask and remaining-budget parity (last candidate has unreachable lhs root 99).
+    let sr_unr = SubRel {
+        dst: 98u32,
+        lhs: Aff { root: 99u32, offset: 0, scale: 1 },
+        rhs: Aff { root: 97u32, offset: 0, scale: 2 },
+    }
+    let rels_d: Vec<(SubRel, u64, u64, u64, u64, u64, u64)> = [
+        (fdet.sub_rels[0], 0, um, 0, um, 0, um),
+        (fdet.sub_rels[1], 0, um, 0, um, 0, um),
+        (fdet.sub_rels[4], 0, um, 0, um, 0, um),
+        (fdet.sub_rels[5], 0, um, 0, um, 0, um),
+        (sr_unr, 0, um, 0, um, 0, um),
+    ]
+    let hits_d: Vec<(u64, Option<i64>, Option<i64>)> = [
+        (0u64, .Some(0), .None),
+        (1u64, .Some(0), .None),
+    ]
+    let bw = 3u64
+    let syw = false
+    let mw = vb_sub_sym_i2_ok(fdet, 100u64, rels_d, hits_d, t_det, 0, mut bw, mut sc_warm, mut syw)
+    let _ = diff_build_adj(100u64, [], mut sc_cold)
+    let bc = 3u64
+    let syc = false
+    let mc = vb_sub_sym_i2_ok(fdet, 100u64, rels_d, hits_d, t_det, 0, mut bc, mut sc_cold, mut syc)
+    assert mw == 12u64 && mc == mw && bw == 2u64 && bc == bw
 
     // 3. facts_proves_scaled_bridge skips e2.b solves when lhs_root cannot reach any e1.a,
     // and keeps exact mul (div_mode=false) and div (div_mode=true) bounds.

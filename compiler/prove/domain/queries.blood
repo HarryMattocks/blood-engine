@@ -995,7 +995,12 @@ priv fn vb_sub_sym_i2_ok(
             if i2 == i1 || (need & bit) == 0u64 || (ok & bit) != 0u64 { continue }
             let (sr2, _, _, l2_lo, _, _, _) = rels[i2]
             if sr2.lhs.root == r1 || sr2.lhs.root.to_u64() >= ns { continue }
-            if sssp_known_sink(sc, ns, ne, r1) { break }
+            if ne >= DENSE_SPFA_MIN_EDGES {
+                // Ensure adjacency before testing sinks so budget accounting depends only on
+                // (f.edges, ns), not on whether a prior diff_build_adj cleared sssp_adj_ver.
+                let _ = sssp_ensure_adj(ns, f.edges, mut sc)
+                if sssp_known_sink(sc, ns, ne, r1) { break }
+            }
             if probe_b == 0u64 { return need }
             let before = probe_b
             if vb_u_aff_diff_budget(
