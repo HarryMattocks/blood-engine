@@ -55,16 +55,26 @@ priv fn dev_type_route(ty: compiler.BirTypeNode) -> DevRoute {
     }
 }
 
-/// Host bindings must be resolved before the image can be partitioned.
-priv fn dev_route_gap(f: compiler.BirFunction) -> Option<str> {
-    // A signal handler may run it: LLVM lowers its traps to `llvm.trap()` and its entry `hidden`.
+/// Image-wide route gaps that prevent partitioning even when a unit stays in the LLVM provider:
+/// `signal_safe` `@c_fn` entries stay `hidden` in LLVM, and `HostIo` must be resolved first.
+priv fn dev_closure_gap(f: compiler.BirFunction) -> Option<str> {
     if f.signal_safe { return .Some("a signal_safe @c_fn lowers through LLVM") }
     for block in f.blocks {
         for inst in block.insts {
-            match dev_route(inst.op) {
-                .Direct => ()
-                .Unresolved => return .Some("unresolved host I/O")
-                .UnsupportedOp => return .Some("unsupported native op: ${compiler.bir_op_name(inst.op)}")
+            if dev_route(inst.op) is .Unresolved { return .Some("unresolved host I/O") }
+        }
+    }
+    .None
+}
+
+/// Direct-lowering route gap for one function, including ops that must stay in the LLVM provider
+/// or companion (`UnsupportedOp`) as well as image-wide [[dev_closure_gap]] refusals.
+priv fn dev_route_gap(f: compiler.BirFunction) -> Option<str> {
+    if dev_closure_gap(f) is .Some(why) { return .Some(why) }
+    for block in f.blocks {
+        for inst in block.insts {
+            if dev_route(inst.op) is .UnsupportedOp {
+                return .Some("unsupported native op: ${compiler.bir_op_name(inst.op)}")
             }
         }
     }
