@@ -11,6 +11,7 @@ priv struct CheckoutEditBase {
     /// For each captured file, the accepted position it keeps (`.None` when added), or `.None`
     /// when the layout is unchanged and positions match one to one.
     kept: Option<Vec<Option<u64>>>
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty()
 }
 
 /// Re-read a single file whose text was omitted by `sources.stat` when its cached digest differs
@@ -286,6 +287,7 @@ priv fn checkout_edit_open(mut owner: blood.store_v2.Session, cmd: Command, requ
     sites.seal = .None
     sites.held_checkout = .None
     sites.reuse_slot = .Accepted
+    sites.reuse_backing = blood.store_v2.StdBacking.empty()
     sites.registry_is_subset = false
     sites.reuse_bytes = .None
     // A generation-0 store with neither a seal nor a staged catalog records `ColdStore` below.
@@ -445,6 +447,7 @@ priv fn checkout_edit_with_disk(
         mut owner, cmd, request, now, rule, source_request, lib, demand, files,
         mut fallback, mut sites,
     ) ?? return .Fallback
+    base.std_backing = query_std_backing(lib)
     let delta_files = blood.ingest.IngestDelta { pkgs: delta.pkgs.clone() }
     let added = Set.new<str>()
     // Paths rebound across a layout change count as changed only once the addition is admitted.
@@ -1380,15 +1383,16 @@ priv fn qv2_unpack_catalog_decls(
     cache_dir: str,
     slot: CatalogSlot,
     digest: blood_core.ContentDigest,
+    std_backing: blood.store_v2.StdBacking,
     mut raw: Vec<u8>,
     mut has_raw: bool,
     mut prof: blood.drive_core.RunProfile,
-) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
+) -> Option<(CheckoutCatalog, u64)> needs { std.sys.Fs } {
     let unpack_t0 = qv2_sub_begin(prof)
-    let out: Option<CheckoutCatalog> = if !has_raw {
+    let out: Option<(CheckoutCatalog, u64)> = if !has_raw {
         match catalog_bytes_in(cache_dir, slot, digest) {
             .Some(loaded) => {
-                let cat = checkout_catalog_unpack(catalog_frame_body(loaded.view_of()))
+                let cat = checkout_catalog_from_frame(loaded.view_of(), std_backing)
                 raw = move loaded
                 has_raw = true
                 move cat
@@ -1396,7 +1400,7 @@ priv fn qv2_unpack_catalog_decls(
             .None => .None
         }
     } else {
-        checkout_catalog_unpack(catalog_frame_body(raw.view_of()))
+        checkout_catalog_from_frame(raw.view_of(), std_backing)
     }
     qv2_sub_end(mut prof, .CatalogReadUnpack, unpack_t0)
     out
@@ -1430,6 +1434,7 @@ priv fn checkout_edit_finish(
     let digest = base.digest
     let slot = base.slot
     let keep_bytes = base.keep_bytes
+    let std_backing = move base.std_backing
     let kept = move base.kept
     if kept is .Some && !qv2_mounted_delta_ok(lib, delta_files, added) { return .Fallback }
     let state = move base.state
@@ -1442,7 +1447,15 @@ priv fn checkout_edit_finish(
                 if qv2_scoped_decls_read(request.cache_dir, digest, slot, wanted) is .Some(sub) {
                     let runtime = checkout_runtime(request.cache_dir, slot, digest)
                         ?? return .Fallback
-                    sites = ImportSites { sources: move state.sources, reuse: .Some((digest, move runtime)), reuse_slot: slot, registry_is_subset: true, seal: matched_seal, held_checkout }
+                    sites = ImportSites {
+                        sources: move state.sources,
+                        reuse: .Some((digest, move runtime)),
+                        reuse_slot: slot,
+                        reuse_backing: move std_backing,
+                        registry_is_subset: true,
+                        seal: matched_seal,
+                        held_checkout,
+                    }
                     registry = move sub
                     return .Patch([])
                 }
@@ -1462,6 +1475,7 @@ priv fn checkout_edit_finish(
         }
         sites.reuse = .Some((digest, move runtime))
         sites.reuse_slot = slot
+        sites.reuse_backing = move std_backing
         sites.seal = matched_seal
         sites.held_checkout = held_checkout
         return .Patch([])
@@ -1473,6 +1487,8 @@ priv fn checkout_edit_finish(
     let has_raw = false
     let header_opt: Option<CheckoutHeader> = .None
     let full_opt: Option<CheckoutCatalog> = .None
+    let local_decl_count = 0u64
+    let frame_base: Option<CatalogBase> = .None
     let has_lazy_cat = false
     let lazy_cat = CatalogLazy {}
     defer { if has_lazy_cat { catalog_lazy_close(lazy_cat) } }
@@ -1482,7 +1498,11 @@ priv fn checkout_edit_finish(
         let lazy_opt = catalog_open_lazy(request.cache_dir, slot, digest, mut try_eager)
         if move lazy_opt is .Some(opened) {
             let CatalogLazyOpen { cat, runtime: rt } = move opened
-            header_opt = .Some(CheckoutHeader { runtime: move rt, decl_count: cat.decl_count, decls_start: cat.decls_start })
+            frame_base = cat.base_ref
+            local_decl_count = cat.decl_count
+            header_opt = .Some(CheckoutHeader {
+                runtime: move rt, decl_count: cat.decl_count, decls_start: cat.decls_start,
+            })
             lazy_cat = move cat
             has_lazy_cat = true
         }
@@ -1490,11 +1510,17 @@ priv fn checkout_edit_finish(
     if !has_lazy_cat && try_eager {
         let raw_opt = catalog_bytes_in(request.cache_dir, slot, digest)
         if raw_opt is .Some(loaded) {
-            let body = catalog_frame_body(loaded.view_of())
+            frame_base = catalog_frame_base(loaded.view_of())
+            // Eager byte-slice row decoding reads only the local frame, so unpack layered catalogs
+            // into `[local.., base..]` when `catalog_open_lazy` was not used.
+            if frame_base is .Some(_) { lazy_ok = false }
             if lazy_ok {
-                header_opt = checkout_header_unpack(body)
-            } else {
-                full_opt = checkout_catalog_unpack(body)
+                header_opt = checkout_header_unpack(catalog_frame_body(loaded.view_of()))
+            } else if checkout_catalog_from_frame(loaded.view_of(), std_backing)
+                is .Some((cat, lc))
+            {
+                full_opt = .Some(move cat)
+                local_decl_count = lc
             }
             raw = move loaded
             has_raw = true
@@ -1513,8 +1539,25 @@ priv fn checkout_edit_finish(
     if lazy_ok {
         let .Some(hdr) = move header_opt else { return .Fallback }
         let body_len = if has_lazy_cat { lazy_cat.body_len } else { catalog_frame_body(raw.view_of()).len() }
-        let idx_opt = catalog_index_open_with_offsets(request.cache_dir, slot, digest, hdr.decl_count, hdr.decls_start, body_len)
-        match move idx_opt {
+        let opened_idx: Option<CatalogIndex> = match catalog_index_open_with_offsets(
+            request.cache_dir, slot, digest, hdr.decl_count, hdr.decls_start, body_len,
+        ) {
+            .Some(idx) => {
+                let CatalogIndex { frozen, row_offsets } = move idx
+                if has_lazy_cat {
+                    match catalog_attach_std_base(mut lazy_cat, move frozen, std_backing) {
+                        .Some(layered) => .Some(CatalogIndex {
+                            frozen: move layered, row_offsets: move row_offsets,
+                        })
+                        .None => .None
+                    }
+                } else {
+                    .Some(CatalogIndex { frozen: move frozen, row_offsets: move row_offsets })
+                }
+            }
+            .None => .None
+        }
+        match move opened_idx {
             .Some(idx) => {
                 let CatalogIndex { frozen, row_offsets } = move idx
                 runtime = move hdr.runtime
@@ -1532,9 +1575,10 @@ priv fn checkout_edit_finish(
                     lazy_cat = CatalogLazy {}
                     has_lazy_cat = false
                 }
-                let .Some(catalog) = qv2_unpack_catalog_decls(
-                    request.cache_dir, slot, digest, mut raw, mut has_raw, mut prof,
+                let .Some((catalog, lc)) = qv2_unpack_catalog_decls(
+                    request.cache_dir, slot, digest, std_backing, mut raw, mut has_raw, mut prof,
                 ) else { return .Fallback }
+                local_decl_count = lc
                 runtime = move catalog.runtime
                 decls = move catalog.declarations
                 has_full_decls = true
@@ -1553,6 +1597,7 @@ priv fn checkout_edit_finish(
         sites.sources = move state.sources
         sites.reuse = .Some((digest, move runtime))
         sites.reuse_slot = slot
+        sites.reuse_backing = move std_backing
         if keep_bytes { sites.reuse_bytes = .Some(move raw) }
         sites.seal = matched_seal
         sites.held_checkout = held_checkout
@@ -1560,7 +1605,10 @@ priv fn checkout_edit_finish(
         return .Patch([])
     }
     if !lazy_ok {
-        match catalog_index_open(request.cache_dir, slot, digest, decls.len()) {
+        match catalog_index_open_layered(
+            request.cache_dir, slot, digest, local_decl_count, decls.len(),
+            frame_base, std_backing,
+        ) {
             .Some(opened) => {
                 frozen_idx = move opened
                 has_frozen = true
@@ -1593,8 +1641,8 @@ priv fn checkout_edit_finish(
             has_lazy_cat = false
         }
         lazy_offsets = .None
-        let .Some(catalog) = qv2_unpack_catalog_decls(
-            request.cache_dir, slot, digest, mut raw, mut has_raw, mut prof,
+        let .Some((catalog, _)) = qv2_unpack_catalog_decls(
+            request.cache_dir, slot, digest, std_backing, mut raw, mut has_raw, mut prof,
         ) else { return .Fallback }
         runtime = move catalog.runtime
         decls = move catalog.declarations
@@ -1625,8 +1673,8 @@ priv fn checkout_edit_finish(
         fallback = saved_fallback
         saw_corrupt_index = true
         if !has_full_decls {
-            let .Some(catalog) = qv2_unpack_catalog_decls(
-                request.cache_dir, slot, digest, mut raw, mut has_raw, mut prof,
+            let .Some((catalog, _)) = qv2_unpack_catalog_decls(
+                request.cache_dir, slot, digest, std_backing, mut raw, mut has_raw, mut prof,
             ) else { return .Fallback }
             runtime = move catalog.runtime
             decls = move catalog.declarations
@@ -1652,8 +1700,8 @@ priv fn checkout_edit_finish(
                 has_lazy_cat = false
             }
             if !has_full_decls {
-                let .Some(catalog) = qv2_unpack_catalog_decls(
-                    request.cache_dir, slot, digest, mut raw, mut has_raw, mut prof,
+                let .Some((catalog, _)) = qv2_unpack_catalog_decls(
+                    request.cache_dir, slot, digest, std_backing, mut raw, mut has_raw, mut prof,
                 ) else { return .Fallback }
                 decls = move catalog.declarations
                 has_full_decls = true
@@ -1698,6 +1746,7 @@ priv fn checkout_edit_finish(
     if !catalog_changed {
         sites.reuse = .Some((digest, move runtime))
         sites.reuse_slot = slot
+        sites.reuse_backing = move std_backing
         if keep_bytes || saw_corrupt_index { sites.reuse_bytes = .Some(move raw) }
         sites.held_checkout = held_checkout
         if move scoped_sub is .Some(sub) && decls.len() == 0 && !used_file_candidates && !saw_corrupt_index {
@@ -2213,23 +2262,18 @@ fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal,
             if sites.library.catalog is .Some(summary) {
                 // Unlike a single Link root, the test planner must account for every
                 // member of the pinned library, including dependency declarations.
-                let est = sites.library.pack_estimate(decls.len(), summary.runtime.len())
                 if stage_cold_target is .Some && !inv.read_only_store && reuse && was_cold {
-                    let frame = catalog_frame_begin(CATALOG_HEADER_LEN + est + catalog_decls_table_len(est))
-                    let rt_end = sites.library.pack_into(move decls, summary.runtime, mut frame)
-                    let table = {
-                        let body = frame.view_of()[CATALOG_HEADER_LEN..frame.len()]
-                        blood_core.unpacked_within<CheckoutCatalog>(body, STD_PACK_LIMIT) ?? fail HostRefusal { text: "invalid mounted test catalog" }
-                    }
-                    let cat_key = catalog_frame_finish(mut frame, rt_end)
-                    staged_overlay = .Some(CatalogImage { key: cat_key, fresh: .Some(move frame) })
-                    decls = move table.declarations
-                } else {
-                    let body: Vec<u8> = Vec.with_capacity<u8>(est)
-                    let _ = sites.library.pack_into(move decls, summary.runtime, mut body)
-                    let table = blood_core.unpacked_within<CheckoutCatalog>(body, STD_PACK_LIMIT) ?? fail HostRefusal { text: "invalid mounted test catalog" }
-                    decls = move table.declarations
+                    let img = pack_catalog_with(
+                        sites.library,
+                        CheckoutCatalog {
+                            declarations: decls.clone(),
+                            runtime: summary.runtime.clone(),
+                        },
+                    )
+                    staged_overlay = .Some(move img)
                 }
+                decls = sites.library.merge_decls(move decls)
+                    ?? fail HostRefusal { text: "invalid mounted test catalog" }
             }
         }
     }

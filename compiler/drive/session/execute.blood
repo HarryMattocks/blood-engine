@@ -1692,6 +1692,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 let text_dir = if request.index is .BranchGreen { cache_root.clone() } else { request.cache_dir.clone() }
                 let ch = move changed
                 let built = qv2_lazy_sites_for(move text_dir, sites.reuse_slot, ix.policy, cat_key, move ch, lib)
+                built.std_backing = query_std_backing(lib)
                 if capture.digests.len() == program.files.len() {
                     match move lazy_paths {
                         .Some(idx) => {
@@ -1827,7 +1828,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             let source_files = qv2_source_map(program, capture.digests)
             let missing_list = missing_names.items()
             let text_dir = if request.index is .BranchGreen { cache_root } else { request.cache_dir }
-            if checkout_text_issue_paths(text_dir, sites.reuse_slot, catalog_key, missing_names) is .Some(paths) {
+            if checkout_text_issue_paths(
+                text_dir, sites.reuse_slot, catalog_key, missing_names, query_std_backing(lib),
+            ) is .Some(paths) {
                 if checkout_text_load_paths(text_dir, ix.policy, catalog_key, source_files, paths, mut sites) {
                     let complete = true
                     for name in missing_list {

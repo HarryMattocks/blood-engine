@@ -40,7 +40,7 @@ test "a sealed genesis hit does not open std.pack; damaged capsules rebuild from
         let (frozen, _) = hit.genesis(mut disk, cache, location, true) ?? fail NotFound {}
         assert frozen.prefix.get()?.snapshot() == tree && hit.files is .None
         assert !std.sys.Fs.exists("$cache/std.pack")?
-        for name in ["std.names", "std.sources", "backing.pack", "genesis.k2"] {
+        for name in ["std.names", "std.sources", "std.catalog", "backing.pack", "genesis.k2"] {
             let path = "$cache/$name"
             let data = std.sys.Fs.read(path)?
             let at = data.len() / 2
@@ -119,7 +119,9 @@ test "fresh overlay and complete importer produce identical head and catalog; ov
         assert fresh.overlay(mut disk, dir, location, cmd, mut local, collision, 2, program.names, mut decls, mut overlay) is .None
         let only = fresh.overlay(mut disk, dir, location, cmd, mut local, delta, 2, program.names, mut decls, mut overlay) ?? fail NotFound {}
         assert only.len() == 2 && overlay.library.records() == 1 && fresh.files is .None
-        assert overlay.library.pack(move decls, []) == blood_core.packed(CheckoutCatalog { declarations: all, runtime: [] })
+        let merged = overlay.library.merge_decls(move decls) ?? fail NotFound {}
+        assert blood_core.packed(CheckoutCatalog { declarations: merged, runtime: [] }) ==
+            blood_core.packed(CheckoutCatalog { declarations: all, runtime: [] })
         assert blood.query.ingest_mounted(mut local, move only, move overlay.library.prefix)? == oracle
         assert local.current() == owner.current() && local.owner().generation.value == 0
 
@@ -2576,6 +2578,8 @@ test "k2_std_build_genesis_at_fd and k2_std_proofs_at_fd stay bound to bundle_fd
         let orig_bundle = "$moved/$stage_leaf/k2-std/$key_hex"
         assert std.sys.Fs.exists("$orig_bundle/std.names")?
         assert std.sys.Fs.exists("$orig_bundle/std.sources")?
+        assert std.sys.Fs.exists("$orig_bundle/std.catalog")?
+        assert std.sys.Fs.exists("$orig_bundle/std.catalog.index")?
         assert std.sys.Fs.exists("$orig_bundle/backing.pack")?
         assert std.sys.Fs.exists("$orig_bundle/genesis.k2")?
         assert std.sys.Fs.exists("$orig_bundle/proofs/$proof_id/std.proof")?
@@ -2669,10 +2673,8 @@ test "k2_std_work_base_for skips and rejects matching or unusable scratch bases"
     }
 }
 
-test "StdOverlay.pack_estimate shares catalog_pack_estimate" {
-    let empty = StdOverlay {}
-    assert empty.pack_estimate(10u64, 2u64) == catalog_pack_estimate(10u64, 2u64)
-    assert empty.pack_estimate(10u64, 2u64) == 2u64 * 64u64 + 10u64 * 256u64 + 64u64
+test "catalog_pack_estimate scales with runtime and declaration counts" {
+    assert catalog_pack_estimate(10u64, 2u64) == 2u64 * 64u64 + 10u64 * 256u64 + 64u64
 }
 
 test "QueryStd.stage omits partial-restage tables on unmounted and mounted paths" {

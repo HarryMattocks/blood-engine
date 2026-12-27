@@ -3460,7 +3460,12 @@ priv fn qv2_probe_checkout_edit(db: str, root: str, lib: QueryStd, id: blood.emi
     let changed = Set.new<str>()
     let prof = blood.drive_core.RunProfile.off()
     let fallback = blood.drive_core.QueryFallback.NoFallback
-    match checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, .Check, qv2_source_map(program, capture.digests.clone()), mut changed, mut prof, mut fallback, mut decls, mut sites) {
+    let src_map = qv2_source_map(program, capture.digests.clone())
+    match checkout_edit_with_disk(
+        mut disk, root, mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean,
+        source_request, lib, .None, .Check, src_map, mut changed, mut prof, mut fallback,
+        mut decls, mut sites,
+    ) {
         .Patch(ops) => .Some(move ops)
         .Rejected | .Fallback => .None
     }

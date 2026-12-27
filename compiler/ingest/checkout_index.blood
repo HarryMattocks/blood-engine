@@ -114,6 +114,9 @@ pub struct FrozenCheckoutIndex {
     priv by_file: FrozenLookup<str, Vec<CheckoutEntry>> = FrozenLookup {}
     priv storage: FrozenCheckoutStorage = .Owned
     priv auth: ChunkAuth = ChunkAuth.empty()
+    /// Optional single read-only base layer (rows shifted by `count`).
+    /// Never serialized into a sidecar frame; `owned_pack_segment` refuses layered indices.
+    priv base: Option<Box<FrozenCheckoutIndex>> = .None
 }
 
 priv fn frozen_lookup_slab<K, V>(t: FrozenLookup<K, V>, is_rows: bool) -> [u8] from { t } {
@@ -126,7 +129,7 @@ priv fn frozen_lookup_slab<K, V>(t: FrozenLookup<K, V>, is_rows: bool) -> [u8] f
 /// field or table fails to compile until framing is updated (borrowed non-`Copy` structs cannot be
 /// destructured in place here).
 priv fn frozen_checkout_owned_slab(f: FrozenCheckoutIndex, idx: u64) -> Option<[u8]> from { f } {
-    if !(f.storage is .Owned) { return .None }
+    if f.base is .Some(_) || !(f.storage is .Owned) { return .None }
     let is_rows = (idx & 1u64) == 1u64
     match idx >> 1u64 {
         0u64 => .Some(frozen_lookup_slab(f.public, is_rows))
@@ -165,6 +168,7 @@ pub fn FrozenCheckoutIndex.owned_pack_segment(
 
 impl bind.Pack for FrozenCheckoutIndex {
     fn pack(x: Self, mut out: buf<u8>) {
+        assert x.base is .None
         match x.storage {
             .Owned => {
                 let idx = 0u64
