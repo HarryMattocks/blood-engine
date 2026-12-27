@@ -352,19 +352,19 @@ test "profile scan: AArch64 fallback covers long prologues and inline stack-prob
     assert ldr_finds[0].kind is .SpillFrame
     assert ldr_finds[0].count == 81952
     let ldr_20k: Vec<u32> = [
-        0xA9BE7BFD, 0xF9000BFC, 0x910003FD, 0xD14017E9,
+        0xA9BE7BFD, 0xD14017E9, 0xF9000BFC, 0x910003FD,
         0xD14007FF, 0xF94003FF, 0xEB2963FF, 0x54FFFFA1, 0x910003E0,
     ]
     assert scan_a64_frame(ldr_20k, .Absent).0 == 20512
 
-    // LLVM 21 Linux -O3 order: cmp sp, x9 before str/ldr xzr, [sp].
+    // LLVM 21 Linux -O3 hoisted order: sub x9, sp before saves, cmp sp, x9 before touch.
     let cmp_first_str: Vec<u32> = [
-        0xA9BE7BFD, 0xF9000BFC, 0x910003FD, 0xD14017E9,
+        0xA9BE7BFD, 0xD14017E9, 0xF9000BFC, 0x910003FD,
         0xD14007FF, 0xEB2963FF, 0xF90003FF, 0x54FFFFA1, 0x910003E0,
     ]
     assert scan_a64_frame(cmp_first_str, .Absent).0 == 20512
     let cmp_first_ldr: Vec<u32> = [
-        0xA9BE7BFD, 0xF9000BFC, 0x910003FD, 0xD14017E9,
+        0xA9BE7BFD, 0xD14017E9, 0xF9000BFC, 0x910003FD,
         0xD14007FF, 0xEB2963FF, 0xF94003FF, 0x54FFFFA1, 0x910003E0,
     ]
     assert scan_a64_frame(cmp_first_ldr, .Absent).0 == 20512
@@ -383,7 +383,7 @@ test "profile scan: AArch64 fallback covers long prologues and inline stack-prob
     ]
     assert scan_a64_frame(aligned_rot_signed, .Absent).0 == 20544
     let aligned_rot_unsigned: Vec<u32> = [
-        0xA9BE7BFD, 0xF9000BFC, 0x910003FD, 0xD14017E9, 0xD1008129, 0x927AE529,
+        0xA9BE7BFD, 0xD14017E9, 0xF9000BFC, 0xD1008129, 0x927AE529, 0x910003FD,
         0xD14007FF, 0xEB2963FF, 0x540000A9, 0xF94003FF,
         0xD14007FF, 0xEB2963FF, 0x54FFFFA8, 0x9100013F, 0xF94003FF, 0x910003E0,
     ]
@@ -394,6 +394,16 @@ test "profile scan: AArch64 fallback covers long prologues and inline stack-prob
         0xD14013FF, 0xEB2963FF, 0x54FFFFA8, 0x9100013F,
     ]
     assert scan_a64_frame(aligned_rot_mismatch, .Absent).0 == 32
+
+    // Prologue-setup words that overwrite the anchor register stop skipping.
+    let clobber_x19: Vec<u32> = [
+        0xA9BE7BFD, 0xD14017F3, 0x910003F3, 0xD14007FF, 0xEB3363FF, 0xF90003FF, 0x54FFFFA1,
+    ]
+    let clobber_x29: Vec<u32> = [
+        0xA9BE7BFD, 0xD14017FD, 0x910043FD, 0xD14007FF, 0xEB3D63FF, 0xF90003FF, 0x54FFFFA1,
+    ]
+    assert scan_a64_frame(clobber_x19, .Absent).0 == 32
+    assert scan_a64_frame(clobber_x29, .Absent).0 == 32
 }
 
 test "profile scan: AArch64 fallback covers FP saves, shrink-wrap, and body stops" {

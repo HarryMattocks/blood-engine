@@ -481,16 +481,32 @@ priv fn prof_a64_is_probe_touch(w: u64) -> bool {
     w == 0xF90003FF || w == 0xF94003FF
 }
 
-/// Sums consecutive `sub xR, xR, #imm{, lsl #12}` instructions (`reg == 31` is `sp`).
+/// Advances past prologue-setup words that do not overwrite `reg`.
+priv fn prof_a64_skip_prologue_setup(c: [u8], start: u64, reg: u64) -> u64 {
+    let j = start
+    while j + 4 <= c.len() {
+        let w = prof_u32(c, j)
+        if !prof_a64_is_prologue_setup(w) { break }
+        if (w & 0xFF8003E0) == 0x910003E0 && (w & 31) == reg { break }
+        // Non-NOP hints include PAuth/CHKFEAT instructions that write x16, x17, or x30.
+        let is_hint = (w & 0xFFFFF01F) == 0xD503201F && w != 0xD503201F
+        if is_hint && (reg == 16 || reg == 17 || reg == 30) { break }
+        j += 4
+    }
+    j
+}
+
+/// Sums `sub xR, xR, #imm{, lsl #12}` instructions (`reg == 31` is `sp`), skipping interleaved
+/// prologue-setup words that do not overwrite `reg`.
 priv fn prof_a64_sub_run(c: [u8], start: u64, reg: u64) -> (u64, u64) {
     let op = 0xD1000000 | (reg << 5) | reg
     let total: u64 = 0
-    let j = start
+    let j = prof_a64_skip_prologue_setup(c, start, reg)
     while j + 4 <= c.len() {
         let w = prof_u32(c, j)
         if (w & 0xFF8003FF) != op { break }
         total = std.u64.saturating_add(total, prof_a64_add_sub_imm(w))
-        j += 4
+        j = prof_a64_skip_prologue_setup(c, j + 4, reg)
     }
     (total, j)
 }
@@ -522,7 +538,9 @@ priv fn prof_a64_probe_loop(c: [u8], start: u64) -> Option<(u64, u64)> {
         }
     }
     let and_self = 0x92000000 | (reg << 5) | reg
-    if j + 4 <= c.len() && (prof_u32(c, j) & 0xFF8003FF) == and_self { j += 4 }
+    if j + 4 <= c.len() && (prof_u32(c, j) & 0xFF8003FF) == and_self {
+        j = prof_a64_skip_prologue_setup(c, j + 4, reg)
+    }
     if j + 24 <= c.len() {
         let s0 = prof_u32(c, j)
         let br = prof_u32(c, j + 8)
