@@ -1572,22 +1572,19 @@ test "an unchanged checkout decodes only the runtime prefix of a v7 catalog" {
 }
 
 
-priv fn query_v2_root(mut disk: blood.drive_core.Disk, cmd: Command, db: str, branch: str, db_explicit: bool) -> str needs { std.os.Libc } fails { CheckoutRootMismatch } {
-    query_v2_root_from(mut disk, cmd, db, branch, db_explicit, ".")?
-}
-
 priv fn query_v2_root_from(mut disk: blood.drive_core.Disk, cmd: Command, db: str, branch: str, db_explicit: bool, launch_dir: str) -> str needs { std.os.Libc } fails { CheckoutRootMismatch } {
-    if cmd is .Load { dir, .. } { return dir.clone() }
     query_v2_resolve_root_from(mut disk, cmd, db, branch, db_explicit, "--db", launch_dir)?.0
 }
 
 priv fn qv2_mismatch_recorded(mut disk: blood.drive_core.Disk, db: str, launch_dir: str) -> Option<str> needs { std.os.Libc } {
-    try {
-        let _ = query_v2_root_from(mut disk, .Check { names: [] }, db, "main", true, launch_dir)?
-        .None
-    } catch {
-        CheckoutRootMismatch { recorded, .. } => .Some(recorded)
-    }
+    let .Err(m) = (try query_v2_root_from(mut disk, .Check { names: [] }, db, "main", true, launch_dir)) else { return .None }
+    .Some(m.recorded)
+}
+
+priv fn outside_workspace_dir(mut disk: blood.drive_core.Disk, dir: str) -> Option<str> needs { std.os.Libc } {
+    if blood.drive_core.pkg_root_above(mut disk, dir) is .None { return .Some(dir.clone()) }
+    if !std.os.windows() && blood.drive_core.pkg_root_above(mut disk, "/") is .None { return .Some("/") }
+    .None
 }
 
 test "a poisoned V1 checkout-root cannot redirect K2 and a moved K2 root follows its store" {
@@ -1600,18 +1597,12 @@ test "a poisoned V1 checkout-root cannot redirect K2 and a moved K2 root follows
         std.os.mkdir_all("$nested/.blood")?
         std.os.mkdir_all(stale)?
         let disk = blood.drive_core.system_disk()
-        let neutral: str = if blood.drive_core.pkg_root_above(mut disk, dir) is .None {
-            dir.clone()
-        } else if !std.os.windows() && blood.drive_core.pkg_root_above(mut disk, "/") is .None {
-            "/"
-        } else {
-            return
-        }
+        let .Some(neutral) = outside_workspace_dir(mut disk, dir) else { return }
         blood.drive_core.disk_make_dir_all(mut disk, db)?
         // A stale V1 checkout-root beside the K2 cache must never resolve a K2 root.
         blood.drive_core.disk_replace(mut disk, "$db/checkout-root.main", std.bytes.of_str(stale))?
         assert k2_checkout_root(mut disk, db, "main") is Option.None
-        let ignored = query_v2_root(mut disk, .Check { names: [] }, db, "main", true)?
+        let ignored = query_v2_root_from(mut disk, .Check { names: [] }, db, "main", true, ".")?
         assert ignored != stale && ignored != db
         // A nested .blood store records a project-relative root; renaming the whole
         // project moves the marker with it and resolves against the new project directory.
@@ -1643,8 +1634,8 @@ test "a poisoned V1 checkout-root cannot redirect K2 and a moved K2 root follows
         // Once B disappears, explicit --db falls back to the workspace above cwd.
         std.os.remove_all(b)?
         let expected_fallback = query_v2_cwd_root_from(mut disk, ".") ?? "."
-        assert query_v2_root(mut disk, .Check { names: [] }, ext, "main", true)? == expected_fallback
-        assert query_v2_root(mut disk, .Load { dir: b.clone(), mode: .Full }, ext, "main", true)? == b
+        assert query_v2_root_from(mut disk, .Check { names: [] }, ext, "main", true, ".")? == expected_fallback
+        assert query_v2_root_from(mut disk, .Load { dir: b.clone(), mode: .Full }, ext, "main", true, ".")? == b
     }
 }
 
@@ -1654,15 +1645,15 @@ test "query root refuses mismatched explicit --db while preferring cwd for impli
         k2_remember_root(mut disk, "st", "main", "wt-a")
         assert k2_checkout_root(mut disk, "st", "main") == Option.Some("wt-a")
         // Outside any workspace, the remembered K2 root is used for both implicit and explicit stores.
-        assert query_v2_root(mut disk, .Check { names: [] }, "st", "main", false)? == "wt-a"
-        assert query_v2_root(mut disk, .Check { names: [] }, "st", "main", true)? == "wt-a"
+        assert query_v2_root_from(mut disk, .Check { names: [] }, "st", "main", false, ".")? == "wt-a"
+        assert query_v2_root_from(mut disk, .Check { names: [] }, "st", "main", true, ".")? == "wt-a"
         // Inside a different workspace, an implicit local store prefers the launch tree over a
         // copied marker, while an explicit --db fails closed naming the recorded root.
         blood.drive_core.disk_replace(mut disk, "./workspace.blood", std.bytes.of_str("Workspace { members: [] }\n"))?
-        assert query_v2_root(mut disk, .Check { names: [] }, "st", "main", false)? == "."
+        assert query_v2_root_from(mut disk, .Check { names: [] }, "st", "main", false, ".")? == "."
         assert qv2_mismatch_recorded(mut disk, "st", ".") == .Some("wt-a")
         // Missing marker falls back to the launch workspace even with explicit --db.
-        assert query_v2_root(mut disk, .Check { names: [] }, "fresh-st", "main", true)? == "."
+        assert query_v2_root_from(mut disk, .Check { names: [] }, "fresh-st", "main", true, ".")? == "."
         assert !parse_args(["check"], DRIVE_DEFAULT_DB, .Compact)?.db_explicit
         assert parse_args(["--db", "/tmp/ext", "check"], DRIVE_DEFAULT_DB, .Compact)?.db_explicit
         assert parse_args(["--db=/tmp/ext", "check"], DRIVE_DEFAULT_DB, .Compact)?.db_explicit
@@ -1682,7 +1673,7 @@ test "implicit query root is canonicalized so absolute, parent-bouncing, and mix
         k2_remember_root(mut disk, db, "main", other.clone())
         let .Some(raw_here) = blood.drive_core.pkg_root_above(mut disk, ".") else { return }
         let want_here = checkout_dir_key(disk, raw_here.clone()) ?? raw_here
-        let implicit = query_v2_root(mut disk, .Check { names: [] }, db, "main", false)?
+        let implicit = query_v2_root_from(mut disk, .Check { names: [] }, db, "main", false, ".")?
         assert implicit == want_here && blood.drive_core.path_is_abs(implicit)
         let want_other = checkout_dir_key(disk, other) ?? other
         assert want_other != implicit
@@ -1751,11 +1742,7 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
         let canon_b = checkout_dir_key(disk, b) ?? fail NotFound {}
         let canon_c = checkout_dir_key(disk, c) ?? fail NotFound {}
         assert canon_a != canon_b && canon_b != canon_c && canon_a != canon_c
-        let outside: Option<str> = if blood.drive_core.pkg_root_above(mut disk, elsewhere.clone()) is .None {
-            .Some(elsewhere.clone())
-        } else if !std.os.windows() && blood.drive_core.pkg_root_above(mut disk, "/") is .None {
-            .Some("/")
-        } else { .None }
+        let outside = outside_workspace_dir(mut disk, elsewhere)
 
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 11, b: 22, c: 33, d: 44 }, "")?
         let lib = QueryStd {}
@@ -2140,22 +2127,12 @@ priv fn qv2_capture_root_warn(
     }
 }
 
-priv fn qv2_capture_root_refusal(
-    mut disk: blood.drive_core.Disk,
-    cmd: Command,
-    db: str,
-    from_flag: bool,
-    launch_dir: str,
-) -> (Option<str>, str, str) needs { std.os.Libc } fails { std.Malformed } {
-    let label = if from_flag { "--db" } else { "BLOOD_DB" }
+priv fn qv2_capture_root_refusal(mut disk: blood.drive_core.Disk, db: str, label: str, launch_dir: str) -> str needs { std.os.Libc, std.r#test.Asserts } fails { std.Malformed, NotFound } {
     provide { std.sys.Stdio.Capture } {
-        let refused: Option<str> = try {
-            let _ = query_v2_root_or_refuse(mut disk, cmd, db, "main", true, label, launch_dir)?
-            .None
-        } catch {
-            CheckoutRootMismatch { text, .. } => .Some(text)
-        }
-        (refused, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+        let .Err(m) = (try query_v2_root_or_refuse(mut disk, .Check { names: [] }, db, "main", true, label, launch_dir)) else { fail NotFound {} }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        m.text
     }
 }
 
@@ -2220,29 +2197,19 @@ test "explicit --db or BLOOD_DB fails closed only across distinct workspaces" {
         let argv_flag: Vec<str> = ["--db", ext.clone(), "check"]
         let argv_env: Vec<str> = ["check"]
 
-        // Distinct workspace B (root and subdir) fails closed without writing to stdout/stderr.
-        let (r_b, out_b, err_b) = qv2_capture_root_refusal(mut disk, chk, ext, true, b)?
-        assert out_b == "" && err_b == ""
-        assert r_b is .Some(msg_b) && msg_b.starts_with("--db '$ext' belongs to workspace '$canon_a' (running in '$canon_b');") && msg_b.contains("from '$canon_b' with the same --db")
-
-        let (r_bsub, out_bsub, err_bsub) = qv2_capture_root_refusal(mut disk, chk, ext, true, "$b/src/sub")?
-        assert out_bsub == "" && err_bsub == ""
-        assert r_bsub is .Some(msg_bsub) && msg_bsub.starts_with("--db '$ext' belongs to workspace '$canon_a' (running in '$canon_b');")
-
-        // BLOOD_DB origin labels the refusal with BLOOD_DB instead of --db.
-        let (r_env, out_env, err_env) = qv2_capture_root_refusal(mut disk, chk, ext, false, b)?
-        assert out_env == "" && err_env == ""
-        assert r_env is .Some(msg_env) && msg_env.starts_with("BLOOD_DB '$ext' belongs to workspace '$canon_a' (running in '$canon_b');") && msg_env.contains("with the same BLOOD_DB")
-
-        // Nested project-owned store belonging to A fails closed when launched from B.
-        let (r_nest, out_nest, err_nest) = qv2_capture_root_refusal(mut disk, chk, a_nested, true, b)?
-        assert out_nest == "" && err_nest == ""
-        assert r_nest is .Some(msg_nest) && msg_nest.contains("--db '$a_nested'") && msg_nest.contains(canon_a) && msg_nest.contains(canon_b)
-
-        // Standalone single-package project (package.blood only) also fails closed.
-        let (r_pkg, out_pkg, err_pkg) = qv2_capture_root_refusal(mut disk, chk, ext, true, pkg_only)?
-        assert out_pkg == "" && err_pkg == ""
-        assert r_pkg is .Some(msg_pkg) && msg_pkg.contains("--db '$ext'") && msg_pkg.contains(canon_a) && msg_pkg.contains(canon_pkg)
+        // Distinct workspace B (root and subdir), BLOOD_DB origin, nested store, and standalone
+        // package.blood project all fail closed without writing to stdout or stderr.
+        for (case_db, label, launch, want_here) in [
+            (ext.clone(), "--db", b.clone(), canon_b.clone()),
+            (ext.clone(), "--db", "$b/src/sub", canon_b.clone()),
+            (ext.clone(), "BLOOD_DB", b.clone(), canon_b.clone()),
+            (a_nested, "--db", b.clone(), canon_b.clone()),
+            (ext.clone(), "--db", pkg_only, canon_pkg),
+        ] {
+            let msg = qv2_capture_root_refusal(mut disk, case_db, label, launch)?
+            assert msg.starts_with("$label '$case_db' belongs to workspace '$canon_a' (running in '$want_here');")
+            assert msg.contains("from '$want_here' with the same $label")
+        }
 
         // Same workspace A (root, trailing slash, subdir) and member of matching workspace stay silent.
         assert qv2_capture_root_warn(mut disk, chk, ext, "main", true, argv_flag, a)? == (canon_a.clone(), "", "")
@@ -2251,12 +2218,7 @@ test "explicit --db or BLOOD_DB fails closed only across distinct workspaces" {
         assert qv2_capture_root_warn(mut disk, chk, ws_db, "main", true, ["--db", ws_db.clone(), "check"], "$ws_member/src")? == (canon_ws, "", "")
 
         // Outside any workspace stays silent.
-        let outside: Option<str> = if blood.drive_core.pkg_root_above(mut disk, elsewhere) is .None {
-            .Some(elsewhere)
-        } else if !std.os.windows() && blood.drive_core.pkg_root_above(mut disk, "/") is .None {
-            .Some("/")
-        } else { .None }
-        if outside is .Some(out_dir) {
+        if outside_workspace_dir(mut disk, elsewhere) is .Some(out_dir) {
             assert qv2_capture_root_warn(mut disk, chk, ext, "main", true, argv_flag, out_dir)? == (canon_a.clone(), "", "")
         }
 
@@ -2278,9 +2240,7 @@ test "explicit --db or BLOOD_DB fails closed only across distinct workspaces" {
             assert qv2_capture_root_warn(mut disk, chk, ext, "main", true, argv_flag, "$alias_a/src/sub")? == (canon_a.clone(), "", "")
             let alias_db = "$alias_a/.blood/store-main"
             assert qv2_capture_root_warn(mut disk, chk, alias_db, "main", true, ["--db", alias_db.clone(), "check"], a)? == (canon_a.clone(), "", "")
-            let (r_ab, out_ab, err_ab) = qv2_capture_root_refusal(mut disk, chk, ext, true, alias_b)?
-            assert out_ab == "" && err_ab == ""
-            assert r_ab is .Some(msg_ab) && msg_ab.starts_with("--db '$ext' belongs to workspace '$canon_a' (running in '$canon_b');")
+            assert qv2_capture_root_refusal(mut disk, ext, "--db", alias_b)?.starts_with("--db '$ext' belongs to workspace '$canon_a' (running in '$canon_b');")
         }
 
         // In-memory disk normalization strips leading ./ and trailing / before comparing.
@@ -2289,9 +2249,7 @@ test "explicit --db or BLOOD_DB fails closed only across distinct workspaces" {
         blood.drive_core.disk_replace(mut mem, "./workspace.blood", std.bytes.of_str(ws))?
         blood.drive_core.disk_replace(mut mem, "wt-a/workspace.blood", std.bytes.of_str(ws))?
         assert qv2_capture_root_warn(mut mem, chk, "st", "main", true, ["--db", "st", "check"], "./wt-a/")? == ("wt-a", "", "")
-        let (r_m, out_m, err_m) = qv2_capture_root_refusal(mut mem, chk, "st", true, ".")?
-        assert out_m == "" && err_m == ""
-        assert r_m is .Some(msg_m) && msg_m.starts_with("--db 'st' belongs to workspace 'wt-a' (running in '.');")
+        assert qv2_capture_root_refusal(mut mem, "st", "--db", ".")?.starts_with("--db 'st' belongs to workspace 'wt-a' (running in '.');")
 
         // `query_v2_marker_root` reuses the caller's `local` root without re-climbing.
         assert query_v2_marker_root(mut disk, ext_copy, "main", .Some(canon_b.clone())) == .Some(canon_b)
@@ -2302,24 +2260,22 @@ test "explicit --db or BLOOD_DB fails closed only across distinct workspaces" {
         // and `db_from_flag` controls the label even when another option's value looks like `--db`.
         let prof = blood.drive_core.RunProfile.off()
         let zero = blood.Hash { a: 0, b: 0, c: 0, d: 0 }
-        let mem_inv = CliInvocation { db: "st", branch: "main", db_explicit: true, db_from_flag: true, format: .Compact, argv: ["--db", "st", "check"], cmd: chk.clone() }
-        let lib_refused = try { let _ = qv2_library(mut mem, mem_inv, zero, mut prof)?; false } catch {
+        let mem_inv = CliInvocation { db: "st", branch: "main", db_explicit: true, db_from_flag: true, format: .Compact, argv: ["--db", "st", "check"], cmd: chk }
+        assert try {
+            let _ = qv2_library(mut mem, mem_inv, zero, mut prof)?
+            false
+        } catch {
             CheckoutRootMismatch { recorded, here, .. } => recorded == "wt-a" && here == "."
-            blood.drive_core.IoFailed => false
-            blood.drive_core.BackingRefused => false
+            _ => ?
         }
-        assert lib_refused
         assert qv2_prepare_dispatch(mut mem, mem_inv, zero, mut prof)? is .Err(prep_err) && prep_err.starts_with("--db 'st' belongs to workspace 'wt-a'")
-        let env_inv = CliInvocation { db: "st", branch: "main", db_explicit: true, db_from_flag: false, format: .Compact, argv: ["profile", "--profdata", "--db=x", "main"], cmd: chk.clone() }
+        let env_inv = CliInvocation { db_from_flag: false, argv: ["profile", "--profdata", "--db=x", "main"], ..mem_inv }
         assert qv2_prepare_dispatch(mut mem, env_inv, zero, mut prof)? is .Err(env_err) && env_err.starts_with("BLOOD_DB 'st' belongs to workspace 'wt-a'")
 
         // Control bytes in mismatch paths are replaced with `?` so diagnostics stay single-line.
-        let ctrl_mem = blood.drive_core.mem_files()
-        k2_remember_root(mut ctrl_mem, "st", "main", "wt\x1b[31m\na")
-        blood.drive_core.disk_replace(mut ctrl_mem, "./workspace.blood", std.bytes.of_str(ws))?
-        let (ctrl_err, ctrl_out, ctrl_se) = qv2_capture_root_refusal(mut ctrl_mem, chk, "st", true, ".")?
-        assert ctrl_out == "" && ctrl_se == ""
-        assert ctrl_err is .Some(cm) && cm.contains("'wt?[31m?a'") && !cm.contains("\n") && !cm.contains("\x1b")
+        k2_remember_root(mut mem, "st-ctrl", "main", "wt\x1b[31m\na")
+        let cm = qv2_capture_root_refusal(mut mem, "st-ctrl", "--db", ".")?
+        assert cm.contains("'wt?[31m?a'") && !cm.contains("\n") && !cm.contains("\x1b")
     }
 }
 
@@ -2341,47 +2297,36 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
 
         let a = "$dir/a"
         let b = "$dir/b"
-        let b_same = "$dir/b_same"
-        let elsewhere = "$dir/elsewhere"
         let ext = "$dir/ext"
         let ext_clone = "$dir/ext_clone"
-        std.os.mkdir_all("$a/src")?
-        std.os.mkdir_all("$b/src")?
-        std.os.mkdir_all("$b_same/src")?
-        std.os.mkdir_all(elsewhere)?
         let pkg = "Package { name: \"app\", version: \"0.1.0\", entry: \"app.main\" }\n"
         let ok_a = "namespace app\npub fn main() -> u8 { 7 }\n"
-        let bad_b = "namespace app\npub fn main() -> u8 { \"broken\" }\n"
-        let ok_b = "namespace app\npub fn main() -> u8 { 9 }\n"
-        std.sys.Fs.write("$a/package.blood", std.bytes.of_str(pkg))?
-        std.sys.Fs.write("$a/src/main.blood", std.bytes.of_str(ok_a))?
-        std.sys.Fs.write("$b/package.blood", std.bytes.of_str(pkg))?
-        std.sys.Fs.write("$b/src/main.blood", std.bytes.of_str(bad_b))?
-        std.sys.Fs.write("$b_same/package.blood", std.bytes.of_str(pkg))?
-        std.sys.Fs.write("$b_same/src/main.blood", std.bytes.of_str(ok_a))?
+        for (root, src) in [(a.clone(), ok_a.clone()), (b.clone(), "namespace app\npub fn main() -> u8 { \"broken\" }\n")] {
+            std.os.mkdir_all("$root/src")?
+            std.sys.write_text("$root/package.blood", pkg)?
+            std.sys.write_text("$root/src/main.blood", src)?
+        }
 
         let disk = blood.drive_core.system_disk()
         let canon_a = checkout_dir_key(disk, a) ?? fail NotFound {}
         let canon_b = checkout_dir_key(disk, b) ?? fail NotFound {}
-        let canon_b_same = checkout_dir_key(disk, b_same) ?? fail NotFound {}
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 31, b: 32, c: 33, d: 34 }, "")?
         let some_id: Option<blood.emit.BinaryIdentity> = .Some(id.clone())
 
         provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(a)? }
-        let load_a = drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "."], "", some_id, .Compact)
-        assert load_a.rendered.code == 0
+        assert drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "."], "", some_id, .Compact).rendered.code == 0
         assert k2_checkout_root(mut disk, ext, "main") == .Some(canon_a.clone())
         qv2_copy_dir(ext, ext_clone)?
 
         // Seed a passing last-run log so `test --failed` proves it refuses instead of reporting
         // "no failed tests" from worktree A, and leaves the saved log untouched.
         let log_dir = test_run_log_dir(ext) ?? fail NotFound {}
-        let clean_log = TestRunLog { schema_version: TEST_RUN_LOG_SCHEMA, ok: true, exit_code: 0, passed: 1, picked: 1, executed: 1 }
-        assert test_run_log_save(log_dir, clean_log)
+        assert test_run_log_save(log_dir, trl_ok_log(1))
         let saved_log = std.sys.Fs.read("$log_dir/run-000001.json")?
 
         // From sibling worktree B while A still exists, every non-load store verb fails closed.
         provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(b)? }
+        let want_msg = "--db '$ext' belongs to workspace '$canon_a' (running in '$canon_b'); use a fresh --db or run `blood load .` from '$canon_b' with the same --db to rebind it"
         let refused_cmds: Vec<Vec<str>> = [
             ["--db", ext.clone(), "check"],
             ["--db", ext.clone(), "--read-only-store", "check"],
@@ -2398,21 +2343,17 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
         for argv in refused_cmds {
             let r = drive_route_fmt(mut disk, argv, "", some_id, .Compact).rendered
             assert r.code == 2
-            assert r.text.contains(canon_a)
-            assert r.text.contains(canon_b)
-            assert r.text.contains("blood load .")
+            assert r.text == "error: $want_msg\n"
         }
         assert std.sys.Fs.read("$log_dir/run-000001.json")? == saved_log
         assert !std.sys.Fs.exists("$log_dir/run-000002.json")?
-        assert !std.sys.Fs.exists("$ext/run")?
 
-        // `run_workspace_with` with an explicit `root_override` also refuses a mismatched store.
+        // `run_workspace_with` with an explicit `root_override` also refuses without creating `<db>/run`.
         let run_inv = parse_args(["--db", ext.clone(), "run"], "", .Compact)?
         let run_tel = blood.diag.CallTelemetry.begin(run_inv.argv, run_inv.verb, run_inv.db, run_inv.branch, false)
-        let run_mode = RunBuildMode { profile: .Dev, symbols: false }
-        let run_ov = run_workspace_with(mut disk, run_inv, id, "", run_mode, "", [], mut run_tel, .Some(b.clone()), .Empty, .None, run_default_spawn_opts())
+        let run_ov = run_workspace_with(mut disk, run_inv, id, "", RunBuildMode { profile: .Dev, symbols: false }, "", [], mut run_tel, .Some(b.clone()), .Empty, .None, run_default_spawn_opts())
         assert run_ov.code == 2
-        assert run_ov.text.contains(canon_a)
+        assert run_ov.text == "error: $want_msg\n"
         assert !std.sys.Fs.exists("$ext/run")?
 
         // `BLOOD_DB` origin and `--json` emit exit 2 with the matching label and payload.
@@ -2422,36 +2363,32 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
         let r_json = drive_route_fmt(mut disk, ["--db", ext.clone(), "--json", "check"], "", some_id, .Compact).rendered
         assert r_json.code == 2
         assert r_json.text.contains("\"ok\":false")
-        assert r_json.text.contains(canon_a)
-        assert r_json.text.contains(canon_b)
+        assert r_json.text.contains(want_msg)
         assert k2_checkout_root(mut disk, ext, "main") == .Some(canon_a.clone())
 
         // `load .` checks B (never A); a failing load does not move the recorded marker.
-        let load_bad = drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "."], "", some_id, .Compact).rendered
-        assert load_bad.code == 1
+        assert drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "."], "", some_id, .Compact).rendered.code == 1
         assert k2_checkout_root(mut disk, ext, "main") == .Some(canon_a.clone())
 
+        // A cloned store matching the new worktree's content rebinds under `load --stage-only .`.
+        std.sys.write_text("$b/src/main.blood", ok_a)?
+        assert drive_route_fmt(mut disk, ["--db", ext_clone.clone(), "load", "--stage-only", "."], "", some_id, .Compact).rendered.code == 0
+        assert k2_checkout_root(mut disk, ext_clone, "main") == .Some(canon_b.clone())
+        assert k2_cache_marker_read(mut disk, ext_clone, "main", "checkout-store") == checkout_dir_key(disk, ext_clone)
+
         // `load --stage-only .` refuses unchecked drift on an existing head; full `load .` rebinds.
-        std.sys.Fs.write("$b/src/main.blood", std.bytes.of_str(ok_b))?
+        std.sys.write_text("$b/src/main.blood", "namespace app\npub fn main() -> u8 { 9 }\n")?
         let stage_drift = drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "--stage-only", "."], "", some_id, .Compact).rendered
         assert stage_drift.code == 1
         assert stage_drift.text.contains("cannot replace an existing head")
         assert k2_checkout_root(mut disk, ext, "main") == .Some(canon_a)
-        let load_b = drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "."], "", some_id, .Compact).rendered
-        assert load_b.code == 0
+        assert drive_route_fmt(mut disk, ["--db", ext.clone(), "load", "."], "", some_id, .Compact).rendered.code == 0
         assert k2_checkout_root(mut disk, ext, "main") == .Some(canon_b)
         assert drive_route_fmt(mut disk, ["--db", ext.clone(), "check"], "", some_id, .Compact).rendered.code == 0
 
-        // A cloned store matching the new worktree's content rebinds under `load --stage-only .`.
-        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(b_same)? }
-        let stage_same = drive_route_fmt(mut disk, ["--db", ext_clone.clone(), "load", "--stage-only", "."], "", some_id, .Compact).rendered
-        assert stage_same.code == 0
-        assert k2_checkout_root(mut disk, ext_clone, "main") == .Some(canon_b_same)
-        assert k2_cache_marker_read(mut disk, ext_clone, "main", "checkout-store") == checkout_dir_key(disk, ext_clone)
-
         // From a neutral non-workspace directory, explicit `--db` still checks its bound root.
-        if blood.drive_core.pkg_root_above(mut disk, elsewhere) is .None {
-            provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(elsewhere)? }
+        if blood.drive_core.pkg_root_above(mut disk, dir) is .None {
+            provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(dir)? }
             assert drive_route_fmt(mut disk, ["--db", ext, "check"], "", some_id, .Compact).rendered.code == 0
         }
     }
@@ -2561,7 +2498,7 @@ test "load member hint sanitizer replaces ASCII and C1 controls" {
     assert qv2_sanitize_ctrl("x\u{00a0}y") == "x\u{00a0}y"
 }
 
-test "load member hint on Mem walks no sibling directories and Command.Load root short-circuits" {
+test "load member hint on Mem walks no sibling directories" {
     provide { std.os.Libc } {
         let pkg = "Package { name: \"app\", version: \"0.1.0\" }\n"
         let ws_manifest = "Workspace { members: [\"pkg/**\"] }\n"
@@ -2598,11 +2535,6 @@ test "load member hint on Mem walks no sibling directories and Command.Load root
         assert r_s.0 == "pkg/b/"
         let .Some(h_s) = r_s.1 else { assert false; return }
         assert h_s == "hint: 'pkg/b/' is a member of workspace '.'; run `blood load .` from the workspace root so sibling dependencies resolve"
-
-        // `query_v2_root_from` returns a Load dir without probing the disk.
-        let mem_load = blood.drive_core.mem_files()
-        assert query_v2_root_from(mut mem_load, .Load { dir: "pkg/b/", mode: .Full }, "st", "main", false, ".")? == "pkg/b/"
-        assert mem_load.calls == 0u64
     }
 }
 
