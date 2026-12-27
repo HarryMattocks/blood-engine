@@ -40,7 +40,11 @@ test "a sealed genesis hit does not open std.pack; damaged capsules rebuild from
         let (frozen, _) = hit.genesis(mut disk, cache, location, true) ?? fail NotFound {}
         assert frozen.prefix.get()?.snapshot() == tree && hit.files is .None
         assert !std.sys.Fs.exists("$cache/std.pack")?
-        for name in ["std.names", "std.sources", "std.catalog", "backing.pack", "genesis.k2"] {
+        let capsule_files = [
+            "std.names", "std.sources", "std.catalog", "std.catalog.index",
+            "backing.pack", "genesis.k2",
+        ]
+        for name in capsule_files {
             let path = "$cache/$name"
             let data = std.sys.Fs.read(path)?
             let at = data.len() / 2
@@ -314,6 +318,17 @@ test "fresh overlay and complete importer produce identical head and catalog; ov
             return
         }
         assert fb_m.tree == .Some(want_tree)
+        // A repeat .AllowBacked memo hit reuses the cached catalog source with no disk read.
+        let orig_cat = std.sys.Fs.read("$bundle/std.catalog")?
+        std.sys.Fs.remove("$bundle/std.catalog")?
+        let hit_decls: Vec<V2Decl> = []
+        let hit_sites = ImportSites {}
+        assert query_std_overlay_with(
+            mut ok_fb_lib, mut disk, dir, fb_loc, cmd, mut accepted, delta, 2, program.names,
+            mut hit_decls, mut hit_sites, Set.new(), .AllowBacked, mut fb_memo,
+        ) is .Some
+        assert hit_sites.library.merge_decls([]) is .Some(_)
+        std.sys.Fs.write("$bundle/std.catalog", orig_cat)?
     }
 }
 

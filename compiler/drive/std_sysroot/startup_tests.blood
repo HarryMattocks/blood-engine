@@ -496,7 +496,7 @@ test "QueryStd.overlay accepts disjoint profile targets and declines mounted one
             methods: blood.query.FrozenMethods {},
             selects: blood.ingest.freeze_lookup(sel_map),
             summary: StdSummary {
-                pkgs: ["core_alias", "core.blood"],
+                pkgs: [StdPkgSpan { pkg: "core_alias" }, StdPkgSpan { pkg: "core.blood" }],
                 runtime: [],
                 sources: blood.query.as_digest(blood.zero_hash()),
             },

@@ -192,21 +192,29 @@ test "v10 catalog layers shared std.catalog and std.catalog.index and fails clos
         std.sys.Fs.write(std_cat_path, std_frame)?
         std.sys.Fs.write(std_idx_path, std_idx_raw)?
         let summary = StdSummary {
-            pkgs: ["std"],
+            pkgs: [StdPkgSpan { pkg: "std" }],
             catalog: std_key,
             catalog_index: std_idx_key,
             catalog_count: 2u64,
             runtime: [],
             sources: zero,
         }
-        // Writable (0o644) shared files are not borrowable; read-only (0o444) files are on POSIX.
+        // Group/other-writable files (0o664/0o646) are refused; 0o644 and 0o444 are accepted.
         if std.os.target() is .Linux | .MacOs {
-            checkout_fs_chmod(std_cat_path, 0o644)?
+            checkout_fs_chmod(std_cat_path, 0o664)?
             checkout_fs_chmod(std_idx_path, 0o644)?
             assert !std_catalog_borrowable(std_dir, summary)
+            checkout_fs_chmod(std_cat_path, 0o644)?
+            checkout_fs_chmod(std_idx_path, 0o646)?
+            assert !std_catalog_borrowable(std_dir, summary)
+            checkout_fs_chmod(std_idx_path, 0o644)?
+            assert std_catalog_borrowable(std_dir, summary)
             checkout_fs_chmod(std_cat_path, 0o444)?
             checkout_fs_chmod(std_idx_path, 0o444)?
             assert std_catalog_borrowable(std_dir, summary)
+            // Keep 0o644 for the layered attach checks below (matching packaged installs).
+            checkout_fs_chmod(std_cat_path, 0o644)?
+            checkout_fs_chmod(std_idx_path, 0o644)?
 
             // Symlinked `std.catalog` is refused without touching the target.
             let sym_dir = "$dir/sym-sysroot"
@@ -224,7 +232,10 @@ test "v10 catalog layers shared std.catalog and std.catalog.index and fails clos
         let d_app = ck_test_decl(1u64, "app", "main", "src/main.blood", true, false)
         let overlay = StdOverlay {
             catalog: .Some(summary),
-            catalog_source: .Shared { dir: std_dir.clone() },
+            catalog_source: .Shared {
+                dir: std_dir.clone(),
+                base: CatalogBase { catalog: std_key, index: std_idx_key },
+            },
         }
         let img = pack_catalog_with(
             overlay, CheckoutCatalog { runtime: [], declarations: [d_app.clone()] },
@@ -260,6 +271,12 @@ test "v10 catalog layers shared std.catalog and std.catalog.index and fails clos
         assert li.row_of(d_app.lineage) == .Some(0u64)
         assert li.row_of(d_std1.lineage) == .Some(2u64)
         blood.ingest.frozen_checkout_index_close(li)
+        let li_audit = catalog_index_open_layered(
+            ws_dir, .Accepted, ws_key, 1u64, 3u64, base_ref, audit,
+        ) ?? fail NotFound {}
+        assert li_audit.row_of(d_app.lineage) == .Some(0u64)
+        assert li_audit.row_of(d_std1.lineage) == .Some(2u64)
+        blood.ingest.frozen_checkout_index_close(li_audit)
 
         // Lazy attach maps both layers on POSIX, routes `[0..1)` and `[1..3)`, and refuses Audit.
         if std.os.target() is .Linux | .MacOs {
@@ -299,6 +316,10 @@ test "v10 catalog layers shared std.catalog and std.catalog.index and fails clos
             std.sys.Fs.write(std_idx_path, bad_idx)?
             checkout_fs_chmod(std_idx_path, 0o444)?
             assert checkout_directory(ws_dir, ws_key, audit) is .None
+            assert !catalog_audit_base_in(ws_dir, .Accepted, ws_key, audit)
+            assert catalog_index_open_layered(
+                ws_dir, .Accepted, ws_key, 1u64, 3u64, base_ref, audit,
+            ) is .None
             assert (try std.sys.Fs.lstat(std_idx_path)) is .Ok(_)
 
             // Tampering `std.catalog` fails `OnDemand` without unlinking the toolchain file.

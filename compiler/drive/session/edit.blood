@@ -1447,6 +1447,9 @@ priv fn checkout_edit_finish(
                 if qv2_scoped_decls_read(request.cache_dir, digest, slot, wanted) is .Some(sub) {
                     let runtime = checkout_runtime(request.cache_dir, slot, digest)
                         ?? return .Fallback
+                    if !catalog_audit_base_in(request.cache_dir, slot, digest, std_backing) {
+                        return .Fallback
+                    }
                     sites = ImportSites {
                         sources: move state.sources,
                         reuse: .Some((digest, move runtime)),
@@ -1467,11 +1470,18 @@ priv fn checkout_edit_finish(
     if delta_files.ops.len() == 0 && qv2_bare_accept(cmd) && demand is .Check {
         let runtime = if keep_bytes {
             let raw = catalog_bytes_in(request.cache_dir, slot, digest) ?? return .Fallback
+            if !std_catalog_audit_base(catalog_frame_base(raw.view_of()), std_backing) {
+                return .Fallback
+            }
             let rt = catalog_frame_runtime(raw.view_of()) ?? return .Fallback
             sites.reuse_bytes = .Some(move raw)
             move rt
         } else {
-            checkout_runtime(request.cache_dir, slot, digest) ?? return .Fallback
+            let rt = checkout_runtime(request.cache_dir, slot, digest) ?? return .Fallback
+            if !catalog_audit_base_in(request.cache_dir, slot, digest, std_backing) {
+                return .Fallback
+            }
+            move rt
         }
         sites.reuse = .Some((digest, move runtime))
         sites.reuse_slot = slot
@@ -1511,16 +1521,32 @@ priv fn checkout_edit_finish(
         let raw_opt = catalog_bytes_in(request.cache_dir, slot, digest)
         if raw_opt is .Some(loaded) {
             frame_base = catalog_frame_base(loaded.view_of())
-            // Eager byte-slice row decoding reads only the local frame, so unpack layered catalogs
-            // into `[local.., base..]` when `catalog_open_lazy` was not used.
-            if frame_base is .Some(_) { lazy_ok = false }
-            if lazy_ok {
-                header_opt = checkout_header_unpack(catalog_frame_body(loaded.view_of()))
-            } else if checkout_catalog_from_frame(loaded.view_of(), std_backing)
-                is .Some((cat, lc))
-            {
-                full_opt = .Some(move cat)
-                local_decl_count = lc
+            // Keep layered catalogs lazy on `keep_bytes` promotion and first single-file checks by
+            // opening `lazy_cat` alongside the retained local `raw` frame; fall back to unpacking
+            // `[local.., base..]` when lazy mapping is unavailable or under `.Audit`.
+            if lazy_ok && frame_base is .Some(_) && !(std_backing.verify() is .Audit) {
+                let ignored = false
+                let maybe_lazy = catalog_open_lazy(request.cache_dir, slot, digest, mut ignored)
+                if move maybe_lazy is .Some(opened) {
+                    let CatalogLazyOpen { cat, runtime: rt } = move opened
+                    local_decl_count = cat.decl_count
+                    header_opt = .Some(CheckoutHeader {
+                        runtime: move rt, decl_count: cat.decl_count, decls_start: cat.decls_start,
+                    })
+                    lazy_cat = move cat
+                    has_lazy_cat = true
+                }
+            }
+            if !has_lazy_cat {
+                if frame_base is .Some(_) { lazy_ok = false }
+                if lazy_ok {
+                    header_opt = checkout_header_unpack(catalog_frame_body(loaded.view_of()))
+                } else if checkout_catalog_from_frame(loaded.view_of(), std_backing)
+                    is .Some((cat, lc))
+                {
+                    full_opt = .Some(move cat)
+                    local_decl_count = lc
+                }
             }
             raw = move loaded
             has_raw = true
@@ -1564,7 +1590,18 @@ priv fn checkout_edit_finish(
                 frozen_idx = move frozen
                 has_frozen = true
                 if file is .Some(path) && scoped_sub is .None {
-                    decls = checkout_file_candidates(catalog_frame_body(raw.view_of()), row_offsets.view_of(), path) ?? return .Fallback
+                    let found = checkout_file_candidates(
+                        catalog_frame_body(raw.view_of()), row_offsets.view_of(), path,
+                    ) ?? return .Fallback
+                    if has_lazy_cat && lazy_cat.base is .Some(bx) {
+                        let b = bx.view()
+                        let base_body = catalog_lazy_read_body(b.cat) ?? return .Fallback
+                        let more = checkout_file_candidates(
+                            base_body.view_of(), b.row_offsets.view_of(), path,
+                        ) ?? return .Fallback
+                        found.append_move(move more)
+                    }
+                    decls = move found
                     used_file_candidates = true
                 }
                 lazy_offsets = .Some(move row_offsets)

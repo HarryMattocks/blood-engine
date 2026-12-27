@@ -1552,21 +1552,36 @@ test "pack_catalog_with frames mounted StdOverlay from its known runtime split w
         d_z.name.pkg = "zoo"
         let d_std = ck_test_decl(2u64, "std", "len", "std/len.blood", true, false)
         d_std.name.pkg = "std"
+        let (std_key, std_frame, maybe_offs) = pack_local_catalog(
+            CheckoutCatalog { runtime: [], declarations: [d_std.clone()] }, .None,
+        )
+        let std_offs = maybe_offs ?? fail NotFound {}
+        let std_spans: Vec<StdPkgSpan> = [StdPkgSpan {
+            pkg: "std", count: 1u64, lo: std_offs[0], hi: std_offs[1],
+        }]
         let summary = StdSummary {
-            pkgs: ["std"],
+            pkgs: std_spans.clone(),
+            catalog: std_key,
             catalog_count: 1u64,
             runtime: roots.clone(),
             sources: zero,
         }
         let overlay = StdOverlay {
             catalog: .Some(move summary),
-            catalog_source: .Flat { decls: [d_std.clone()] },
+            catalog_source: .Flat { frame: move std_frame, spans: move std_spans, count: 1u64 },
         }
         let img = pack_catalog_with(
             overlay,
             CheckoutCatalog { runtime: roots.clone(), declarations: [d_app.clone(), d_z.clone()] },
         )
-        assert img.key != zero
+        assert img.key != zero && img.decls is .None
+        let missing_src = StdOverlay {
+            catalog: .Some(StdSummary { catalog_count: 1u64, runtime: [], sources: zero }),
+        }
+        let bad_img = pack_catalog_with(
+            missing_src, CheckoutCatalog { runtime: [], declarations: [] },
+        )
+        assert bad_img.key == zero && save_catalog(dir, .None, move bad_img).miss is .Some(_)
         let .Some(frame) = move img.fresh else { assert false; return }
         let merged = overlay.merge_decls([d_app, d_z]) ?? fail NotFound {}
         let packed_body = blood_core.packed(CheckoutCatalog {
@@ -1593,17 +1608,21 @@ test "pack_catalog_with frames mounted StdOverlay from its known runtime split w
         let idx_a = blood_core.digest(CATALOG_INDEX_DOMAIN, b"idx-a")
         let sh_a = StdOverlay {
             catalog: .Some(StdSummary {
-                pkgs: ["std"], catalog: dig_a, catalog_index: idx_a, catalog_count: 1u64,
-                runtime: roots.clone(), sources: zero,
+                pkgs: [StdPkgSpan { pkg: "std" }], catalog: dig_a, catalog_index: idx_a,
+                catalog_count: 1u64, runtime: roots.clone(), sources: zero,
             }),
-            catalog_source: .Shared { dir: "$dir/missing-a" },
+            catalog_source: .Shared {
+                dir: "$dir/missing-a", base: CatalogBase { catalog: dig_a, index: idx_a },
+            },
         }
         let sh_b = StdOverlay {
             catalog: .Some(StdSummary {
-                pkgs: ["std"], catalog: dig_b, catalog_index: idx_a, catalog_count: 1u64,
-                runtime: roots.clone(), sources: zero,
+                pkgs: [StdPkgSpan { pkg: "std" }], catalog: dig_b, catalog_index: idx_a,
+                catalog_count: 1u64, runtime: roots.clone(), sources: zero,
             }),
-            catalog_source: .Shared { dir: "$dir/missing-b" },
+            catalog_source: .Shared {
+                dir: "$dir/missing-b", base: CatalogBase { catalog: dig_b, index: idx_a },
+            },
         }
         let img_a = pack_catalog_with(
             sh_a, CheckoutCatalog { runtime: roots.clone(), declarations: [] },

@@ -27,11 +27,11 @@ priv struct CatalogBase {
     index: blood_core.ContentDigest
 }
 
-/// Permission requirement when opening a catalog or index file for lazy read-only mapping.
+/// Mode requirement when opening a catalog or index file for lazy read-only mapping.
 @derive(Copy, Eq)
 priv enum CatalogOpenMode {
     AnyRegular
-    RequireReadOnly
+    TrustedInstall
 }
 
 @derive(Eq)
@@ -213,7 +213,7 @@ priv fn catalog_frame_finish(
 }
 
 /// Estimated packed wire bytes per `V2Decl` (observed ~198 to 235 B across workspace catalogs),
-/// avoiding repeated 2x frame regrows during `pack_local_catalog` and `StdOverlay.pack_estimate`.
+/// avoiding repeated 2x frame regrows during `pack_local_catalog` and `pack_catalog_with`.
 priv const CATALOG_DECL_EST_BYTES: u64 = 256u64
 
 /// Shared capacity hint for a packed `CheckoutCatalog` body (runtime roots plus `V2Decl` rows).
@@ -253,34 +253,64 @@ priv fn pack_local_catalog(
     (key, move frame, move out_offsets)
 }
 
-/// Frame `table` as a v10 catalog image. When `library` borrows a sealed, read-only toolchain
-/// `std.catalog` + `std.catalog.index`, only local declarations are written and the header records
-/// their digests (`CATALOG_FLAG_STD_BASE`). Otherwise any eagerly loaded `std` declarations are
-/// merged into a flat frame. Rows and packed row offsets are kept so `save_catalog` writes the
-/// matching `checkout.index` sidecar without re-unpacking.
-fn pack_catalog_with(library: StdOverlay, move table: CheckoutCatalog) -> CatalogImage {
-    let (packed, base): (CheckoutCatalog, Option<CatalogBase>) = match library.catalog_source {
-        .Shared { .. } => {
-            let b: Option<CatalogBase> = if library.catalog is .Some(c) &&
-                !c.catalog.is_zero() && !c.catalog_index.is_zero()
-            {
-                .Some(CatalogBase { catalog: c.catalog, index: c.catalog_index })
-            } else {
-                .None
-            }
-            (move table, b)
+/// Splice an authenticated, packed `std.catalog` frame's package runs with `table.declarations`
+/// in ascending `name.pkg` order without decoding, cloning, or re-encoding `std` rows.
+priv fn pack_flat_std_catalog(
+    std_frame: [u8],
+    spans: [StdPkgSpan],
+    std_count: u64,
+    table: CheckoutCatalog,
+) -> CatalogImage {
+    let body = catalog_frame_body(std_frame)
+    let est = catalog_pack_estimate(table.declarations.len(), table.runtime.len())
+        .saturating_add(body.len())
+    let out = catalog_frame_begin(CATALOG_HEADER_LEN + est + catalog_decls_table_len(est))
+    bind.Pack.pack(table.runtime, mut out.items)
+    let rt_end = out.len()
+    bind.Pack.pack(table.declarations.len() + std_count, mut out.items)
+    let i = 0u64
+    for sp in spans {
+        while i < table.declarations.len() &&
+            table.declarations[i].name.pkg.cmp(sp.pkg) is .Less
+        {
+            bind.Pack.pack(table.declarations[i], mut out.items)
+            i += 1u64
         }
-        .Flat { decls } => {
-            let merged = merge_catalog_decls_by_pkg(move table.declarations, decls.clone())
-            (CheckoutCatalog { runtime: move table.runtime, declarations: move merged }, .None)
-        }
-        .Empty => (move table, .None)
+        out.push_bytes(body[sp.lo.to_u64()..sp.hi.to_u64()])
     }
-    let (key, frame, offsets) = pack_local_catalog(packed, base)
+    while i < table.declarations.len() {
+        bind.Pack.pack(table.declarations[i], mut out.items)
+        i += 1u64
+    }
+    let key = catalog_frame_finish(mut out, rt_end, .None)
+    CatalogImage { key, fresh: .Some(move out) }
+}
+
+/// Frame `table` as a v10 catalog image. When `library` borrows a sealed toolchain
+/// `std.catalog` + `std.catalog.index`, only local declarations are written and the header records
+/// their digests (`CATALOG_FLAG_STD_BASE`). On `.Flat`, verified packed `std.catalog` row spans are
+/// spliced directly into a flat frame without decoding or re-encoding `std` rows. Local-only and
+/// shared frames retain rows and offsets so `save_catalog` writes `checkout.index` directly.
+fn pack_catalog_with(library: StdOverlay, move table: CheckoutCatalog) -> CatalogImage {
+    let base: Option<CatalogBase> = match library.catalog_source {
+        .Shared { base, .. } => .Some(base)
+        .Flat { frame, spans, count } => {
+            return pack_flat_std_catalog(frame.view_of(), spans.view_of(), count, table)
+        }
+        .Empty => {
+            // Refuse to silently drop a mounted library whose catalog payload is absent.
+            // `save_catalog` rejects an empty frame against the zero key.
+            if library.records() != 0u64 {
+                return CatalogImage { key: blood_core.ContentDigest.zero(), fresh: .Some([]) }
+            }
+            .None
+        }
+    }
+    let (key, frame, offsets) = pack_local_catalog(table, base)
     CatalogImage {
         key,
         fresh: .Some(move frame),
-        decls: .Some(move packed.declarations),
+        decls: .Some(move table.declarations),
         offsets: move offsets,
     }
 }
@@ -453,18 +483,20 @@ fn catalog_index_file_in(dir: str, slot: CatalogSlot) -> CheckoutFile {
 }
 
 priv fn std_catalog_index_file(dir: str) -> CheckoutFile {
-    CheckoutFile {
-        path: "$dir/std.catalog.index",
-        limit: CATALOG_INDEX_MAX_BODY + blood.store_v2.ENVELOPE_OVERHEAD,
-    }
+    CheckoutFile { path: "$dir/std.catalog.index", limit: STD_PACK_LIMIT }
+}
+
+priv fn catalog_stat_mode_ok(st: std.sys.Stat, mode: CatalogOpenMode) -> bool {
+    if mode is .AnyRegular { return true }
+    (std.os.target() is .Linux | .MacOs) && (st.kind is std.sys.FileKind.File) &&
+        st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16
 }
 
 priv fn catalog_fd_mode_ok(fd: std.os.Fd, mode: CatalogOpenMode) -> bool needs { std.sys.Fs } {
     if mode is .AnyRegular { return true }
     if !(std.os.target() is .Linux | .MacOs) { return false }
     let .Some(st) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
-    (st.kind is std.sys.FileKind.File) && st.mode != 0u16 &&
-        (st.mode & K2_TABLES_WRITABLE_BITS) == 0u16
+    catalog_stat_mode_ok(st, mode)
 }
 
 /// Extract the 32-byte trailing `CATALOG_INDEX_DOMAIN` digest of a freshly framed index.
@@ -1213,6 +1245,23 @@ priv fn catalog_lazy_read_decl(lazy: CatalogLazy, offsets: [u32], row: u64) -> O
     (try blood.codec.unpack_bytes<V2Decl>(bytes.view_of())).ok()
 }
 
+/// Verify every remaining declaration chunk of `lazy` (excluding any attached base) and return
+/// its full body (`runtime_bytes ++ decls_bytes`) so callers can scan packed rows without
+/// unpacking every `V2Decl`.
+priv fn catalog_lazy_read_body(lazy: CatalogLazy) -> Option<std.bytes.Bytes> {
+    if catalog_lazy_is_corrupt(lazy) || lazy.decls_start > lazy.body_len { return .None }
+    let decls_off = CATALOG_HEADER_LEN + lazy.decls_start
+    let decls_len = lazy.body_len - lazy.decls_start
+    if decls_len != 0u64 && !lazy.auth.verify_range(lazy.rv, decls_off, decls_len) {
+        return .None
+    }
+    let .Some(bytes) = catalog_index_read_rv(lazy.rv, CATALOG_HEADER_LEN, lazy.body_len) else {
+        lazy.read_failed.store(true, std.sync.Ordering.Release)
+        return .None
+    }
+    .Some(move bytes)
+}
+
 /// Open and lazily authenticate a mapped v10 `checkout.pack` / `staged-checkout.pack` /
 /// `std.catalog` without reading or hashing unread `decls_bytes` chunks. Sets `try_eager = true`
 /// only when mapping is unavailable on this platform or backing (Windows, `ENOSYS`/`ENOTSUP`,
@@ -1292,7 +1341,8 @@ priv fn catalog_open_lazy_file(
     let decl_count: u64 = (try bind.Pack.unpack<u64>(probe[0u64..probe_len], mut cursor)).ok() ?? return .None
     if cursor.at > hdr.decls_len { return .None }
     let post = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
-    if !(post.kind is std.sys.FileKind.File) || post.len != held_len { return .None }
+    if !(post.kind is std.sys.FileKind.File) || post.len != held_len ||
+        !catalog_stat_mode_ok(post, mode) { return .None }
     keep_rv = true
     .Some(CatalogLazyOpen {
         cat: CatalogLazy {
@@ -1307,27 +1357,39 @@ priv fn catalog_open_lazy_file(
     })
 }
 
-/// Cheaply check that `dir/std.catalog` and `dir/std.catalog.index` are regular, non-symlink,
-/// read-only (`mode & 0o222 == 0`) POSIX files whose header/trailer digests match `summary`,
-/// without reading or hashing declaration payloads. Used before emitting a `CATALOG_FLAG_STD_BASE`
-/// workspace catalog; never touches or unlinks toolchain files.
+/// Cheaply check that `dir/std.catalog` and `dir/std.catalog.index` are regular, non-symlink
+/// POSIX files without group/other write bits (`blood.host.GROUP_OTHER_WRITE_MASK`) whose
+/// header, empty runtime section, and index trailer match `summary`, without reading or hashing
+/// declaration payloads. Used before emitting a `CATALOG_FLAG_STD_BASE` workspace catalog; never
+/// touches or unlinks toolchain files.
 priv fn std_catalog_borrowable(dir: str, summary: StdSummary) -> bool needs { std.sys.Fs } {
     if !(std.os.target() is .Linux | .MacOs) { return false }
     if summary.catalog.is_zero() || summary.catalog_index.is_zero() { return false }
     let cf = std_catalog_file(dir)
     let (cfd, clen) = checkout_file_open_read(cf) ?? return false
     defer std.sys.close_quiet(move cfd)
-    if clen < CATALOG_HEADER_LEN || !catalog_fd_mode_ok(cfd, .RequireReadOnly) { return false }
+    if clen < CATALOG_HEADER_LEN || !catalog_fd_mode_ok(cfd, .TrustedInstall) { return false }
     let chdr_buf = std.bytes.Bytes.with_capacity(CATALOG_HEADER_LEN)
     if !catalog_read_exact_at(cfd, 0u64, CATALOG_HEADER_LEN, mut chdr_buf) { return false }
     let chdr = catalog_header_parse(chdr_buf.view_of(), clen, cf.limit, summary.catalog)
         ?? return false
-    if chdr.base is .Some(_) || chdr.decls_len == 0u64 { return false }
+    if chdr.base is .Some(_) || chdr.decls_len == 0u64 || chdr.runtime_len > 16u64 {
+        return false
+    }
+    let rt_buf = std.bytes.Bytes.with_capacity(chdr.runtime_len)
+    if !catalog_read_exact_at(cfd, CATALOG_HEADER_LEN, chdr.runtime_len, mut rt_buf) {
+        return false
+    }
+    if blood_core.digest(CATALOG_RUNTIME_DOMAIN, rt_buf.view_of()) != chdr.runtime_digest {
+        return false
+    }
+    let rt = checkout_runtime_unpack(rt_buf.view_of()) ?? return false
+    if rt.len() != 0u64 { return false }
 
     let xf = std_catalog_index_file(dir)
     let (xfd, xlen) = checkout_file_open_read(xf) ?? return false
     defer std.sys.close_quiet(move xfd)
-    if xlen < CATALOG_INDEX_MIN_LEN || !catalog_fd_mode_ok(xfd, .RequireReadOnly) { return false }
+    if xlen < CATALOG_INDEX_MIN_LEN || !catalog_fd_mode_ok(xfd, .TrustedInstall) { return false }
     let xhdr_buf = std.bytes.Bytes.with_capacity(CATALOG_INDEX_HEADER_LEN)
     if !catalog_read_exact_at(xfd, 0u64, CATALOG_INDEX_HEADER_LEN, mut xhdr_buf) { return false }
     let meta = catalog_index_parse_header(xhdr_buf.view_of(), xlen, summary.catalog)
@@ -1339,8 +1401,9 @@ priv fn std_catalog_borrowable(dir: str, summary: StdSummary) -> bool needs { st
 
 /// Attach the shared `std.catalog` and `std.catalog.index` named by `lazy_cat.base_ref` (if any)
 /// strictly from `std_backing` (never from `.blood/`). Closes `local_frozen` and returns `.None`
-/// on mismatch, missing/writable file, non-Linux/macOS, or `BackingVerify.Audit` (falling back to
-/// eager full-chunk verification or a clean miss without modifying toolchain files).
+/// on mismatch, missing or group/other-writable file, non-Linux/macOS, or `BackingVerify.Audit`
+/// (falling back to eager full-chunk verification or a clean miss without modifying toolchain
+/// files).
 priv fn catalog_attach_std_base(
     mut lazy_cat: CatalogLazy,
     move local_frozen: blood.ingest.FrozenCheckoutIndex,
@@ -1359,7 +1422,7 @@ priv fn catalog_attach_std_base(
     }
     let ignored_eager = false
     let .Some(base_open) = catalog_open_lazy_file(
-        std_catalog_file(base_dir), b.catalog, .RequireReadOnly, mut ignored_eager,
+        std_catalog_file(base_dir), b.catalog, .TrustedInstall, mut ignored_eager,
     ) else {
         blood.ingest.frozen_checkout_index_close(local_frozen)
         return .None
@@ -1376,7 +1439,7 @@ priv fn catalog_attach_std_base(
         .Some(b.index),
         base_cat.decl_count,
         .Some((base_cat.decls_start, base_cat.body_len)),
-        .RequireReadOnly,
+        .TrustedInstall,
     ) else {
         catalog_lazy_close(base_cat)
         blood.ingest.frozen_checkout_index_close(local_frozen)
@@ -1427,7 +1490,7 @@ priv fn catalog_index_open_layered(
         catalog_index_load_file(xf, b.catalog, .Some(b.index), base_count, .None)
     } else {
         match catalog_index_open_file(
-            xf, b.catalog, .Some(b.index), base_count, .None, .RequireReadOnly,
+            xf, b.catalog, .Some(b.index), base_count, .None, .TrustedInstall,
         ) {
             .Some(opened) => .Some(move opened)
             .None => catalog_index_load_file(xf, b.catalog, .Some(b.index), base_count, .None)

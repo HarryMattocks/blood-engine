@@ -799,7 +799,7 @@ priv fn catalog_read_exact_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.byte
 /// both section digests), reads and verifies only the leading runtime prefix
 /// (`b2.drive.catalog-runtime.v1`) into an owned buffer, and re-stats the held
 /// descriptor so both pre- and post-read sizes equal
-/// `88 + runtime_len + decls_len + chunk_count * 32` without reading or hashing
+/// `160 + runtime_len + decls_len + chunk_count * 32` without reading or hashing
 /// the unread `decls` tail or trailing chunk-digest table. Eager readers and
 /// `Staged -> Accepted` promotion call `catalog_bytes_in`, which verifies
 /// `runtime`, the chunk-digest table (`blood.drive.catalog-decls.v3`), and every
@@ -1338,10 +1338,7 @@ priv fn catalog_header_matches(
 }
 
 priv fn std_catalog_file(dir: str) -> CheckoutFile {
-    CheckoutFile {
-        path: "$dir/std.catalog",
-        limit: CATALOG_MAX_BODY + CATALOG_HEADER_LEN + CATALOG_MAX_TABLE,
-    }
+    CheckoutFile { path: "$dir/std.catalog", limit: STD_PACK_LIMIT }
 }
 
 priv fn catalog_frame_body_ok(view: [u8], hdr: CatalogFrameHeader) -> bool {
@@ -1404,27 +1401,96 @@ fn catalog_bytes(
     catalog_bytes_in(dir, .Accepted, digest)
 }
 
-/// Read, verify, and unpack a flat shared `std.catalog` from `dir` (never resolved from `.blood/`).
+/// Read and authenticate a flat shared `std.catalog` frame from `dir` (never resolved from
+/// `.blood/`) without unpacking `V2Decl` rows. Returns `(frame, count, decls_start, body_len)`.
 /// Rejects nested bases, non-empty runtime roots, and any `expected_count` mismatch.
-priv fn std_catalog_read_decls(
+priv fn std_catalog_read_frame(
     dir: str,
     digest: blood_core.ContentDigest,
     expected_count: Option<u64>,
-) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+) -> Option<(Vec<u8>, u64, u64, u64)> needs { std.sys.Fs } {
     if digest.is_zero() { return .None }
     let raw = catalog_bytes_file(std_catalog_file(dir), digest)?
     if catalog_frame_base(raw.view_of()) is .Some(_) { return .None }
-    let cat = checkout_catalog_unpack(catalog_frame_body(raw.view_of()))?
+    let body = catalog_frame_body(raw.view_of())
+    let body_len = body.len()
+    let hdr = checkout_header_unpack(body)?
+    if hdr.runtime.len() != 0u64 { return .None }
+    if expected_count is .Some(want) && hdr.decl_count != want { return .None }
+    .Some((move raw, hdr.decl_count, hdr.decls_start, body_len))
+}
+
+/// Unpack an already-authenticated flat `std.catalog` frame, checking empty runtime and count.
+priv fn std_catalog_unpack_frame(frame: [u8], expected_count: Option<u64>) -> Option<Vec<V2Decl>> {
+    let cat = checkout_catalog_unpack(catalog_frame_body(frame))?
     if cat.runtime.len() != 0u64 { return .None }
     if expected_count is .Some(want) && cat.declarations.len() != want { return .None }
     .Some(move cat.declarations)
 }
 
+/// Read, verify, and unpack a flat shared `std.catalog` from `dir` (never resolved from `.blood/`).
+priv fn std_catalog_read_decls(
+    dir: str,
+    digest: blood_core.ContentDigest,
+    expected_count: Option<u64>,
+) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    let (raw, _, _, _) = std_catalog_read_frame(dir, digest, expected_count)?
+    std_catalog_unpack_frame(raw.view_of(), expected_count)
+}
+
+/// Eagerly verify `dir/std.catalog.index` (trailer, every 8 KiB chunk, header, and `decl_count`).
+priv fn std_catalog_verify_index(
+    dir: str,
+    catalog: blood_core.ContentDigest,
+    index: blood_core.ContentDigest,
+    expected_count: u64,
+) -> bool needs { std.sys.Fs } {
+    if catalog.is_zero() || index.is_zero() { return false }
+    let .Some(loaded) = catalog_index_load_file(
+        std_catalog_index_file(dir), catalog, .Some(index), expected_count, .None,
+    ) else { return false }
+    blood.ingest.frozen_checkout_index_close(loaded.frozen)
+    true
+}
+
+/// Under `BackingVerify.Audit`, eagerly verify a layered frame's shared `std.catalog` and
+/// `std.catalog.index` (including matching `decl_count`). No-op under `.OnDemand` or flat frames.
+priv fn std_catalog_audit_base(
+    base: Option<CatalogBase>,
+    std_backing: blood.store_v2.StdBacking,
+) -> bool needs { std.sys.Fs } {
+    if !(std_backing.verify() is .Audit) { return true }
+    let .Some(b) = base else { return true }
+    let .Some(base_dir) = std_backing.dir() else { return false }
+    let .Some((_, count, _, _)) = std_catalog_read_frame(base_dir, b.catalog, .None) else {
+        return false
+    }
+    std_catalog_verify_index(base_dir, b.catalog, b.index, count)
+}
+
+/// Header-only wrapper around `std_catalog_audit_base` for zero-edit `checkout_runtime` fast paths.
+priv fn catalog_audit_base_in(
+    dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    std_backing: blood.store_v2.StdBacking,
+) -> bool needs { std.sys.Fs } {
+    if !(std_backing.verify() is .Audit) { return true }
+    let f = checkout_file_in(dir, slot)
+    let (fd, file_len) = checkout_file_open_read(f) ?? return false
+    defer std.sys.close_quiet(move fd)
+    if file_len < CATALOG_HEADER_LEN { return false }
+    let buf = std.bytes.Bytes.with_capacity(CATALOG_HEADER_LEN)
+    if !catalog_read_exact_at(fd, 0u64, CATALOG_HEADER_LEN, mut buf) { return false }
+    let hdr = catalog_header_parse(buf.view_of(), file_len, f.limit, digest) ?? return false
+    std_catalog_audit_base(hdr.base, std_backing)
+}
+
 /// Unpack an already-authenticated v10 catalog frame, appending any shared `std.catalog` base
 /// declarations at `[L..L+S)` (matching `FrozenCheckoutIndex.with_base` row numbering). Returns
 /// `(catalog, local_count)`. Fails closed if the frame names a base without a matching
-/// `std_backing` directory, or under `BackingVerify.Audit` if `std.catalog.index` also fails
-/// full-chunk verification.
+/// `std_backing` directory, or under `BackingVerify.Audit` if `std.catalog.index` fails
+/// full-chunk or `decl_count` verification.
 priv fn checkout_catalog_from_frame(
     frame: [u8],
     std_backing: blood.store_v2.StdBacking,
@@ -1436,11 +1502,10 @@ priv fn checkout_catalog_from_frame(
     }
     let base_dir = std_backing.dir()?
     let base_decls = std_catalog_read_decls(base_dir, base.catalog, .None)?
-    if std_backing.verify() is .Audit {
-        let raw_idx = std_catalog_index_file(base_dir).read()?
-        if !catalog_index_frame_ok_trailer(raw_idx.view_of(), base.catalog, .Some(base.index)) {
-            return .None
-        }
+    if std_backing.verify() is .Audit &&
+        !std_catalog_verify_index(base_dir, base.catalog, base.index, base_decls.len())
+    {
+        return .None
     }
     if local_count > std.u64.MAX - base_decls.len() { return .None }
     local.declarations.append_move(move base_decls)

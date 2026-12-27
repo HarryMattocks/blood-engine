@@ -339,7 +339,7 @@ pub fn FrozenCheckoutIndex.row_of(f: FrozenCheckoutIndex, lineage: Lineage) -> O
     if f.auth.is_corrupt() { return .None }
     let .Some(bx) = f.base else { return .None }
     let base_row = frozen_layer_row_of(bx.view(), lineage)?
-    if base_row > std.u64.MAX - f.count { return .None }
+    if base_row >= bx.view().count || base_row > std.u64.MAX - f.count { return .None }
     .Some(f.count + base_row)
 }
 
@@ -445,7 +445,7 @@ pub fn FrozenCheckoutIndex.file_entries(f: FrozenCheckoutIndex, path: str) -> Ve
     out.reserve(more.len())
     for entry in move more {
         let shifted = move entry
-        if shifted.row > std.u64.MAX - f.count { return [] }
+        if shifted.row >= bx.view().count || shifted.row > std.u64.MAX - f.count { return [] }
         shifted.row += f.count
         out.push(move shifted)
     }
@@ -455,8 +455,16 @@ pub fn FrozenCheckoutIndex.file_entries(f: FrozenCheckoutIndex, path: str) -> Ve
 priv fn lookup_public_exact(
     names: NameIndex, index: FrozenCheckoutIndex, removed: Set<Lineage>, ns: str, name: str,
 ) -> ProbeHit {
-    if index.public_exact(ns, name) is .Hit { lineage } && !removed.contains(lineage) {
+    let probe_key = CatalogName { ns: ns.clone(), name: name.clone() }
+    if frozen_layer_public(index, probe_key) is .Some(lineage) && !removed.contains(lineage) {
         return .Hit { lineage }
+    }
+    if !index.auth.is_corrupt() && index.base is .Some(bx) {
+        if frozen_layer_public(bx.view(), probe_key) is .Some(lineage) &&
+            !removed.contains(lineage)
+        {
+            return .Hit { lineage }
+        }
     }
     if names.entries.len() > 0 {
         let key = BindKey.Item { scope: .Public, ns: ns.clone(), name: name.clone() }

@@ -151,8 +151,9 @@ priv fn frozen_checkout_pack_seg_header(f: FrozenCheckoutIndex, idx: u64, slab_l
 
 /// Clear `header`, write the `bind.Pack` framing bytes for segment `idx` of an owned index into
 /// `header`, and return the borrowed raw byte slab that immediately follows it. Returns `.None`
-/// past the last segment or when `f` is externally backed (`idx == 0` is always `.Some` for an
-/// owned index, even when empty, so `.None` at `idx == 0` means externally backed). Concatenating
+/// past the last segment or when `f` is externally backed or layered (`idx == 0` is always `.Some`
+/// for a flat owned index, even when empty, so `.None` at `idx == 0` means backed or layered).
+/// Concatenating
 /// `header` then the returned slice for `idx = 0, 1, ...` until `.None` is byte-identical to
 /// `bind.Pack.pack(f, ...)`.
 pub fn FrozenCheckoutIndex.owned_pack_segment(
