@@ -85,8 +85,22 @@ priv fn vb_add_monotone_bound(mut sc: DiffScratch, env: BirEnv, bits: u8, la: Af
             (vb_aff_eq(la, d), ra, c),
         ] {
             if !same { continue }
-            if vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Strict) { return Option.Some((s, true)) }
-            if best is Option.None && vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Inclusive) { best = Option.Some((s, false)) }
+            // `vb_proves_u_le` is monotone in `bound` except when
+            // `y.offset - x.offset == i64.MAX + 1` (`edge_weight` fits only for `Strict`).
+            if best is .None && (y.offset <= x.offset || sub_i64(y.offset, x.offset) is .Some) {
+                if !vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Inclusive) { continue }
+                if vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Strict) {
+                    return Option.Some((s, true))
+                }
+                best = Option.Some((s, false))
+            } else {
+                if vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Strict) {
+                    return Option.Some((s, true))
+                }
+                if best is .None && vb_proves_u_le(mut sc, env.facts, x, y, BoundKind.Inclusive) {
+                    best = Option.Some((s, false))
+                }
+            }
         }
     }
     best
@@ -864,23 +878,91 @@ priv fn vb_proves_span_via_sub(mut sc: DiffScratch, f: FlowFacts, ia: Aff, ia_hi
         let Option.Some { value: Span.Unsigned { lo: rlo, .. } } = FlowFacts.aff_span(f, sr.rhs) else { continue }
         let Option.Some { value: Span.Unsigned { lo: dl, .. } } = f.spans[sr.dst.to_u64()] else { continue }
         let Option.Some { value: Span.Unsigned { hi: sh, .. } } = FlowFacts.aff_span(f, sr.lhs) else { continue }
-        let Option.Some { value: d2 } = vb_u_diff_unit_span(f, ns, sr.lhs.root, sr.lhs.offset, sh, la.root, la.offset, la_lo, mut sc, mut synced) else { continue }
-        if vb_u_diff_unit_span(f, ns, ia.root, ia.offset, ia_hi, sr.dst, 0i64, dl, mut sc, mut synced) is Option.Some { value: d1 } {
+        // Probe the single constant source `ia.root` before solving varying `sr.lhs.root` sources.
+        let d1_dst = vb_u_diff_unit_span(
+            f, ns, ia.root, ia.offset, ia_hi, sr.dst, 0i64, dl, mut sc, mut synced,
+        )
+        let d1_rhs: Option<i64> = if sr.rhs.scale == 1 {
+            vb_u_diff_unit_span(
+                f, ns, ia.root, ia.offset, ia_hi, sr.rhs.root, sr.rhs.offset, rlo,
+                mut sc, mut synced,
+            )
+        } else {
+            Option<i64>.None
+        }
+        if d1_dst is .None && d1_rhs is .None { continue }
+        let .Some(d2) = vb_u_diff_unit_span(
+            f, ns, sr.lhs.root, sr.lhs.offset, sh, la.root, la.offset, la_lo, mut sc, mut synced,
+        ) else { continue }
+        if d1_dst is .Some(d1) {
             let k: i64 = if rlo > i64_max_u { std.i64.MAX } else { rlo.to_i64() }
-            if add_i64(d1, d2) is Option.Some { value: sum12 } {
-                if add_i64(sum12, width) is Option.Some { value: need } && need <= k { return true }
+            if add_i64(d1, d2) is .Some(sum12) {
+                if add_i64(sum12, width) is .Some(need) && need <= k { return true }
             }
         }
-        if sr.rhs.scale == 1 {
-            if vb_u_diff_unit_span(f, ns, ia.root, ia.offset, ia_hi, sr.rhs.root, sr.rhs.offset, rlo, mut sc, mut synced) is Option.Some { value: d1 } {
-                let k: i64 = if dl > i64_max_u { std.i64.MAX } else { dl.to_i64() }
-                if add_i64(d1, d2) is Option.Some { value: sum12 } {
-                    if add_i64(sum12, width) is Option.Some { value: need } && need <= k { return true }
-                }
+        if d1_rhs is .Some(d1) {
+            let k: i64 = if dl > i64_max_u { std.i64.MAX } else { dl.to_i64() }
+            if add_i64(d1, d2) is .Some(sum12) {
+                if add_i64(sum12, width) is .Some(need) && need <= k { return true }
             }
         }
     }
     false
+}
+
+/// Mark which non-exact `i2` entries in `rels` can satisfy `sr1.lhs - sr2.lhs <= d_c` from at least
+/// one `i1 != i2` in `lhs_hits`, keeping each `sr1.lhs.root` as the outer loop so it stays hot in
+/// `sc.sssp` instead of probing up to `2 * nr` distinct `base2.root` sources first. Returns `None`
+/// when no candidate `i2` is reachable.
+priv fn vb_sub_sym_i2_ok(
+    f: FlowFacts,
+    ns: u64,
+    rels: Vec<(SubRel, u64, u64, u64, u64, u64, u64)>,
+    lhs_hits: Vec<(u64, Option<i64>, Option<i64>)>,
+    rhs: Aff,
+    rl: u64,
+    budget: u64,
+    mut sc: DiffScratch,
+    mut synced: bool,
+) -> Option<Vec<bool>> {
+    let nr = rels.len()
+    let need: Vec<bool> = Vec.filled(nr, false)
+    let rem = 0u64
+    for i2: u64 in 0..nr {
+        let (sr2, _, d2_hi, _, _, _, r2_hi) = rels[i2]
+        let ok_d = rhs.scale == 1 && sr2.dst != rhs.root && (budget > 0u64 || d2_hi <= rl)
+        let ok_r = sr2.rhs.scale == rhs.scale && sr2.rhs.root != rhs.root
+            && (budget > 0u64 || r2_hi <= rl)
+        if ok_d || ok_r {
+            need[i2] = true
+            rem += 1u64
+        }
+    }
+    if rem == 0u64 { return Option.None }
+    let total = rem
+    let ok: Vec<bool> = Vec.filled(nr, false)
+    let probe_b = if budget > 0u64 { 1u64 } else { 0u64 }
+    for (i1, _, _) in lhs_hits {
+        if rem == 0u64 { break }
+        let (sr1, _, _, _, l1_hi, _, _) = rels[i1]
+        for i2: u64 in 0..nr {
+            if i2 == i1 || !need[i2] || ok[i2] { continue }
+            let (sr2, _, _, l2_lo, _, _, _) = rels[i2]
+            let hit = if l1_hi <= l2_lo {
+                true
+            } else {
+                let bc = probe_b
+                vb_u_aff_diff_budget(
+                    f, ns, sr1.lhs, l1_hi, sr2.lhs, l2_lo, mut sc, mut synced, mut bc,
+                ) is .Some
+            }
+            if hit {
+                ok[i2] = true
+                rem -= 1u64
+            }
+        }
+    }
+    if rem == total { Option.None } else { Option.Some(ok) }
 }
 
 /// Whether two exact non-wrapping unsigned subtractions `sr1` (`p1 + q1 == c1`) and `sr2`
@@ -903,22 +985,66 @@ priv fn vb_proves_via_sub_sym(mut sc: DiffScratch, f: FlowFacts, lhs: Aff, lh: u
     let nr = rels.len()
     if nr < 2 { return false }
     let synced = false
+    // When `lhs` cannot use `vb_u_diff_to_unit_le0`, every `d1` shares the single source
+    // `lhs.root`, so precompute `lhs_hits` once (at most one SSSP solve) before scanning `base2`.
+    let scaled_lhs = lhs.scale >= 2 && f.scaled_edges.len() > 0
+    let lhs_hits: Vec<(u64, Option<i64>, Option<i64>)> = []
+    if scaled_lhs {
+        for i1: u64 in 0..nr { lhs_hits.push((i1, Option.None, Option.None)) }
+    } else {
+        for i1: u64 in 0..nr {
+            let (sr1, d1_lo, _, _, _, r1_lo, _) = rels[i1]
+            let sd1 = Aff { root: sr1.dst, offset: 0, scale: 1 }
+            let bd = 1u64
+            let d1_dst = vb_u_aff_diff_budget(
+                f, ns, lhs, lh, sd1, d1_lo, mut sc, mut synced, mut bd,
+            )
+            let br = 1u64
+            let d1_rhs = vb_u_aff_diff_budget(
+                f, ns, lhs, lh, sr1.rhs, r1_lo, mut sc, mut synced, mut br,
+            )
+            if d1_dst is .Some || d1_rhs is .Some {
+                lhs_hits.push((i1, d1_dst, d1_rhs))
+            }
+        }
+        if lhs_hits.len() == 0 { return false }
+    }
     let budget = MAX_BRIDGE_DIFF_QUERIES
+    let i2_ok: Vec<bool> = []
     for exact_only in [true, false] {
+        if !exact_only && !scaled_lhs {
+            let .Some(mask) = vb_sub_sym_i2_ok(
+                f, ns, rels, lhs_hits, rhs, rl, budget, mut sc, mut synced,
+            ) else { return false }
+            i2_ok = mask
+        }
         for i2: u64 in 0..nr {
+            if !exact_only && !scaled_lhs && !i2_ok[i2] { continue }
+            if lhs_hits.len() == 1u64 && lhs_hits[0].0 == i2 { continue }
             let (sr2, _, d2_hi, l2_lo, _, _, r2_hi) = rels[i2]
             let sd2 = Aff { root: sr2.dst, offset: 0, scale: 1 }
             for (base2, b2_hi, other2, o2_hi) in [(sd2, d2_hi, sr2.rhs, r2_hi), (sr2.rhs, r2_hi, sd2, d2_hi)] {
                 if base2.scale != rhs.scale || (base2.root == rhs.root) != exact_only { continue }
                 let Option.Some(d_r) = vb_u_aff_diff_budget(f, ns, base2, b2_hi, rhs, rl, mut sc, mut synced, mut budget) else { continue }
-                for i1: u64 in 0..nr {
+                for (i1, pre_dst, pre_rhs) in lhs_hits {
                     if i1 == i2 { continue }
                     let (sr1, d1_lo, _, _, l1_hi, r1_lo, _) = rels[i1]
                     let Option.Some(d_c) = vb_u_aff_diff_budget(f, ns, sr1.lhs, l1_hi, sr2.lhs, l2_lo, mut sc, mut synced, mut budget) else { continue }
                     let Option.Some(d_rc) = add_i64(d_r, d_c) else { continue }
                     let sd1 = Aff { root: sr1.dst, offset: 0, scale: 1 }
-                    for (p1, p1_lo, q1, q1_lo) in [(sd1, d1_lo, sr1.rhs, r1_lo), (sr1.rhs, r1_lo, sd1, d1_lo)] {
-                        let Option.Some(d1) = vb_u_sub_side_diff(f, ns, lhs, lh, p1, p1_lo, mut sc, mut synced, mut budget) else { continue }
+                    let sides = [
+                        (sd1, d1_lo, sr1.rhs, r1_lo, pre_dst),
+                        (sr1.rhs, r1_lo, sd1, d1_lo, pre_rhs),
+                    ]
+                    for (p1, p1_lo, q1, q1_lo, pre_d1) in sides {
+                        let d1_o = if scaled_lhs {
+                            vb_u_sub_side_diff(
+                                f, ns, lhs, lh, p1, p1_lo, mut sc, mut synced, mut budget,
+                            )
+                        } else {
+                            pre_d1
+                        }
+                        let .Some(d1) = d1_o else { continue }
                         let Option.Some(t1) = add_i64(d_rc, d1) else { continue }
                         let Option.Some(d2) = vb_u_sub_side_diff(f, ns, other2, o2_hi, q1, q1_lo, mut sc, mut synced, mut budget) else { continue }
                         let Option.Some(t2) = add_i64(t1, d2) else { continue }
