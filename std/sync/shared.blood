@@ -88,14 +88,12 @@ pub fn std.rt.shared_off_for(align: u64) -> u64 {
 
 /// Validates a non-zero sync block address via [[shared_check_live]] so handle fields stay
 /// `std.NonZeroU64` (giving `Option<Shared<T>>`, `Option<Channel<T>>`, `Option<Sink<T>>`, and
-/// `Option<Receiver<T>>` an 8-byte null niche).
+/// `Option<Receiver<T>>` an 8-byte null niche). Narrows `ptr >= 1u64` inline instead of calling
+/// `std.NonZeroU64.new` so this step-uncounted `std.sync` helper adds no counted call edge, and
+/// preserves `shared_check_live`'s `requires` trap on zero.
 @inline
 priv fn non_zero_ptr(ptr: u64) -> std.NonZeroU64 {
-    let .Some(nz) = std.NonZeroU64.new(ptr) else {
-        shared_check_live(false);
-        return 1u64
-    };
-    nz
+    if ptr >= 1u64 { ptr } else { shared_check_live(false); 1u64 }
 }
 
 priv fn shared_alloc_box(off: u64, size: u64) -> std.NonZeroU64 {
