@@ -109,7 +109,7 @@ test "Ptr.byte_add and MutPtr.byte_add advance by raw bytes including on zero-si
 priv struct HeldState { list: Vec<u64>, name: str }
 
 /// State that owns heap memory goes into C memory and comes back whole, changed in between.
-test "with std.Unsafe an owned value is put into C memory, worked on in place and taken back" {
+test "with std.Unsafe an owned value is put into C memory, changed by its next holder and taken back" {
     if std.os.target_os() == 2u8 { return }
     provide { HeapProbe } {
         let out: Option<std.ffi.Ptr<u8>> = Option.None
@@ -118,8 +118,9 @@ test "with std.Unsafe an owned value is put into C memory, worked on in place an
         provide { std.Unsafe } {
             let p = std.ffi.MutPtr.from_raw<HeldState>(at.raw())
             p.put(HeldState { list: [1u64, 2u64], name: "state" })
-            let n = p.with() { mut s => s.list.push(3u64); s.list.len() }
-            assert n == 3u64
+            let held = p.take()
+            held.list.push(3u64)
+            p.put(move held)
             let s = p.take()
             assert s.list == [1u64, 2u64, 3u64] && s.name == "state"
         }

@@ -5,7 +5,7 @@ This is [Blood](https://github.com/anomalyco/blood) v0.0.25 with the changes [Bl
 | Change | Files | Why |
 |---|---|---|
 | `http.Outcome.Detach` | `pkg/http/server/exchange.blood`, `pkg/http/server/app_service.blood`, `pkg/http/h1/conn.blood`, `pkg/http/server/worker.blood` | A proxy can hand over a WebSocket request unanswered, so the app behind it accepts or refuses it. Stock Blood must send `101` first. |
-| `std.ffi.MutPtr.put`, `take`, `with` | `std/ffi/ptr.blood` | A program's state can pass through C memory, so C callbacks and stack switches reach it soundly. |
+| `std.ffi.MutPtr.put`, `take` | `std/ffi/ptr.blood` | A program's state can pass through C memory, so C callbacks and stack switches reach it soundly. |
 
 The standard library changed, so build it once and point `blood` at it:
 
