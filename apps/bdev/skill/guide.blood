@@ -1,14 +1,13 @@
-/// Offline guide generation: `docs/guide/` topic cards compiled into
-/// `compiler/drive/guide_data.blood` for the offline `blood guide <topic>` command.
+/// Offline guide validation and staging: `docs/guide/` topic cards validated and expanded into a
+/// `share/guide/` directory (`topics.tsv` plus `<id>.md`) for `blood guide <topic>`.
 ///
-/// CLI: `bdev gen-guide [--root DIR] [--check] [--out PATH]` (wired in `apps/bdev/main.blood`).
+/// CLI: `bdev gen-guide [--root DIR] [--check] [--out DIR]` (wired in `apps/bdev/main.blood`).
 ///
 /// Every topic is registered in `docs/guide/topics.tsv` (`id<TAB>max_bytes<TAB>title<TAB>summary`),
-/// cards may embed tracked snippets with `<!-- include: path -->` or `<!-- include: path#anchor -->`,
-/// and the generated table is emitted byte-for-byte. `gen_guide_render` returns validation and
-/// source-read errors to callers that exit 1; `gen_guide_check` and `run_gen_guide` exit 2 on
-/// output or stdout I/O errors. Without `--out` the table goes to stdout; with it, the file is
-/// replaced atomically.
+/// and cards may embed snippets with `<!-- include: path -->` or `<!-- include: path#anchor -->`.
+/// `--check` alone validates `docs/guide/`; `--check --out DIR` also checks a staged directory
+/// byte-for-byte (rejecting missing or unexpected entries); `--out DIR` writes `topics.tsv` and
+/// each expanded `<id>.md` atomically. Validation/drift exits 1; usage and I/O errors exit 2.
 namespace bdev;
 
 /// Directory holding the Markdown guide cards, relative to the repository root.
@@ -17,16 +16,20 @@ pub const GUIDE_DIR_REL: str = "docs/guide"
 /// Canonical registry of offline `blood guide <topic>` cards.
 pub const GUIDE_TOPICS_REL: str = "docs/guide/topics.tsv"
 
-/// Generated embedded guide table written by `run_gen_guide`.
-pub const GUIDE_OUT_REL: str = "compiler/drive/guide_data.blood"
-
 /// Hard ceiling on the total resolved bytes of all topic cards.
 pub const GUIDE_TOTAL_CAP: u64 = 80000u64
 
-priv const GUIDE_LIST_OVERVIEW_TITLE: str = "Blood Guide"
-priv const GUIDE_LIST_OVERVIEW_SUMMARY: str = "Default overview: minimal package, 5 core laws, workflow, live verbs"
-priv const GUIDE_LIST_STD_TITLE: str = "Blood Std"
-priv const GUIDE_LIST_STD_SUMMARY: str = "Compact typed everyday std signature card"
+/// One validated, include-expanded guide topic card.
+priv struct GuideCard {
+    pub id: str,
+    pub text: str,
+}
+
+/// Validated `topics.tsv` bytes and expanded guide topic cards ready to stage.
+priv struct GuideSet {
+    pub topics_tsv: str,
+    pub cards: Vec<GuideCard>,
+}
 
 priv struct GuideRow {
     id: str,
@@ -56,6 +59,10 @@ priv fn guide_valid_id(id: str) -> bool {
     true
 }
 
+priv fn guide_is_reserved_id(id: str) -> bool {
+    id == "overview" || id == "std" || id == "list" || id == "readme"
+}
+
 priv fn guide_has_id(rows: [GuideRow], id: str) -> bool {
     let i: u64 = 0u64
     while i < rows.len() {
@@ -65,9 +72,6 @@ priv fn guide_has_id(rows: [GuideRow], id: str) -> bool {
     false
 }
 
-priv fn guide_upper_id(id: str) -> str {
-    std.text.ascii_upper_str(id).replace("-", "_")
-}
 
 /// Earliest `*` or `?` wildcard index in `s`, or `.None`.
 priv fn guide_first_glob(s: str) -> Option<u64> {
@@ -1100,18 +1104,6 @@ priv fn guide_raw_str(s: str) -> str {
     "r${h}\"${s}\"${h}"
 }
 
-priv fn guide_append_list_row(mut out: str, id: str, summary: str) {
-    out.push("  ")
-    out.push(id)
-    let n: u64 = id.len()
-    if n < 13u64 {
-        let pad: u64 = 13u64 - n
-        for _ in 0..pad { out.push(" ") }
-    }
-    out.push(" ")
-    out.push(summary)
-    out.push("\n")
-}
 
 /// Split `TARGET` into `(rel, anchor)` on the first `#`, or `(target, "")`.
 priv fn guide_split_include_target(target: str) -> (str, str) {
@@ -1641,8 +1633,8 @@ priv fn guide_validate_doc(root: str, id: str, max_bytes: u64, rows: [GuideRow],
     guide_scan_doc(root, id, rows, excluded, mut reported, text, mut errs)
 }
 
-/// Render the full generated `guide_data.blood` source from `root/docs/guide/`.
-pub fn gen_guide_render(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
+/// Validate `root/docs/guide/` and return `topics.tsv` plus every include-expanded topic card.
+priv fn gen_guide_render(root: str) -> Result<GuideSet, Vec<str>> needs { std.sys.Fs } {
     let errs: Vec<str> = []
     if root.len() == 0u64 { return .Err(["gen-guide: root must not be empty"]) }
     let topics_path: str = "${root}/${GUIDE_TOPICS_REL}"
@@ -1681,7 +1673,7 @@ pub fn gen_guide_render(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
             guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: invalid topic id '${id}'")
             bad = true
         }
-        if id == "overview" || id == "std" || id == "list" || id == "readme" {
+        if guide_is_reserved_id(id) {
             guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: reserved topic id '${id}'")
             bad = true
         }
@@ -1799,44 +1791,11 @@ pub fn gen_guide_render(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
         return .Err(errs)
     }
 
-    let list_text: str = "Blood guide topics (run `blood guide <topic>`, `blood guide list`, or add `--json`):\n"
-    guide_append_list_row(mut list_text, "overview", GUIDE_LIST_OVERVIEW_SUMMARY)
-    guide_append_list_row(mut list_text, "std", GUIDE_LIST_STD_SUMMARY)
+    let cards: Vec<GuideCard> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
-        guide_append_list_row(mut list_text, rows[i].id, rows[i].summary)
+        cards.push(GuideCard { id: rows[i].id.clone(), text: docs[i].clone() })
     }
-
-    let out: str = "// Generated by `apps/bdev/skill/guide.blood` (`run_gen_guide`) from `docs/guide/`. Do not edit by hand.\n"
-    out.push("namespace blood.drive;\n\n")
-    out.push("@derive(std.Json)\npub struct GuideTopicInfo {\n    pub id: str\n    pub title: str\n    pub summary: str\n}\n\n")
-    out.push("pub fn guide_is_known_topic(id: str) -> bool {\n    match id {\n")
-    for i in 0..rows.len() {
-        out.push("        ${guide_raw_str(rows[i].id)} => true\n")
-    }
-    out.push("        _ => false\n    }\n}\n\n")
-    out.push("pub fn guide_lookup_topic(id: str) -> Option<str> {\n    match id {\n")
-    for i in 0..rows.len() {
-        let upper: str = guide_upper_id(rows[i].id)
-        out.push("        ${guide_raw_str(rows[i].id)} => Option.Some(GUIDE_DOC_${upper}.clone())\n")
-    }
-    out.push("        _ => Option.None\n    }\n}\n\n")
-    out.push("pub fn guide_all_topics() -> Vec<GuideTopicInfo> {\n    [\n")
-    out.push("        GuideTopicInfo { id: ${guide_raw_str("overview")}, title: ${guide_raw_str(GUIDE_LIST_OVERVIEW_TITLE)}, summary: ${guide_raw_str(GUIDE_LIST_OVERVIEW_SUMMARY)} },\n")
-    out.push("        GuideTopicInfo { id: ${guide_raw_str("std")}, title: ${guide_raw_str(GUIDE_LIST_STD_TITLE)}, summary: ${guide_raw_str(GUIDE_LIST_STD_SUMMARY)} },\n")
-    for i in 0..rows.len() {
-        out.push("        GuideTopicInfo { id: ${guide_raw_str(rows[i].id)}, title: ${guide_raw_str(rows[i].title)}, summary: ${guide_raw_str(rows[i].summary)} },\n")
-    }
-    out.push("    ]\n}\n\n")
-    out.push("pub fn guide_list_text() -> str {\n    GUIDE_LIST_TEXT.clone()\n}\n\n")
-    out.push("priv const GUIDE_LIST_TEXT: str = ${guide_raw_str(list_text)}\n\n")
-    for i in 0..rows.len() {
-        let upper: str = guide_upper_id(rows[i].id)
-        out.push("priv const GUIDE_DOC_${upper}: str = ${guide_raw_str(docs[i])}\n")
-        if i + 1u64 < rows.len() {
-            out.push("\n")
-        }
-    }
-    .Ok(out)
+    .Ok(GuideSet { topics_tsv: raw, cards })
 }
 
 /// Shell-quoted `cmd_prefix` command that regenerates `out_path` from `root`.
@@ -1926,17 +1885,213 @@ priv fn gen_write_rendered(label: str, out_opt: Option<str>, rendered: Result<st
     }
 }
 
-/// Render `root`'s guide cards and compare byte-for-byte with `out_path`.
-pub fn gen_guide_check(root: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let spec: GenSpec = GenSpec { label: "gen-guide", cmd_prefix: "bdev gen-guide" }
-    gen_check_rendered(spec, root, out_path, gen_guide_render(root))
+priv fn guide_print_errs(errs: [str]) needs { std.sys.Stdio } {
+    for e in errs { std.sys.Stdio.eprintln(bdev_escape_diag(e)) }
 }
 
-/// Runs `bdev gen-guide [--root DIR] [--check] [--out PATH]`; answers the exit code.
+priv fn guide_is_expected_leaf(cards: [GuideCard], name: str) -> bool {
+    if name == "topics.tsv" { return true }
+    for card in cards {
+        if name == "${card.id}.md" { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum GuideFileStatus { Match, Drift, Failed }
+
+/// Strip trailing `/` or `\` separators (preserving `/` and `C:/`) so `lstat` inspects a
+/// symlinked `--out` directory itself instead of traversing through it.
+priv fn guide_trim_out_dir(dir: str) -> str {
+    let end: u64 = dir.len()
+    while end > 1u64 {
+        let c: u8 = dir.byte(end - 1u64)
+        let win: bool = std.os.target() is .Windows
+        if c != '/' && !(win && c == '\\') { break }
+        if win && end == 3u64 && dir.byte(1u64) == ':' { break }
+        end -= 1u64
+    }
+    dir[0u64..end].clone()
+}
+
+priv fn guide_check_dir_file(path: str, expected: str) -> GuideFileStatus needs { std.sys.Fs, std.sys.Stdio } {
+    match kz_lstat(path) {
+        .Ok(.None) => return .Drift,
+        .Ok(.Some(st)) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: not a regular file"))
+                return .Failed
+            }
+        },
+        .Err(kind) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: ${kind}"))
+            return .Failed
+        },
+    }
+    let actual: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: ${kind}"))
+            return .Failed
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: not UTF-8"))
+            return .Failed
+        },
+    }
+    if actual == expected { .Match } else { .Drift }
+}
+
+priv fn guide_write_dir_file(path: str, text: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match kz_lstat(path) {
+        .Ok(.None) => (),
+        .Ok(.Some(st)) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: refusing non-regular target"))
+                return 2u8
+            }
+        },
+        .Err(kind) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: ${kind}"))
+            return 2u8
+        },
+    }
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${path}: ${kind}"))
+            return 2u8
+        },
+    }
+    0u8
+}
+
+priv fn guide_write_dir(out_dir: str, set: GuideSet) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if out_dir.len() == 0u64 {
+        std.sys.Stdio.eprintln("gen-guide: --out directory must not be empty")
+        return 2u8
+    }
+    let dir: str = guide_trim_out_dir(out_dir)
+    match kz_lstat(dir) {
+        .Ok(.None) => {
+            try { std.sys.Fs.make_dir_all(dir)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: ${kind}"))
+                    return 2u8
+                },
+            }
+        },
+        .Ok(.Some(st)) => {
+            if !(st.kind is std.sys.FileKind.Dir) {
+                std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: not a regular directory"))
+                return 2u8
+            }
+        },
+        .Err(kind) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: ${kind}"))
+            return 2u8
+        },
+    }
+    let trc: u8 = guide_write_dir_file("${dir}/topics.tsv", set.topics_tsv)
+    if trc != 0u8 { return trc }
+    for card in set.cards {
+        let rc: u8 = guide_write_dir_file("${dir}/${card.id}.md", card.text)
+        if rc != 0u8 { return rc }
+    }
+    0u8
+}
+
+/// Render `root`'s guide cards and compare byte-for-byte with staged directory `out_dir`.
+priv fn gen_guide_check(root: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if out_dir.len() == 0u64 {
+        std.sys.Stdio.eprintln("gen-guide: --out directory must not be empty")
+        return 2u8
+    }
+    let set: GuideSet = match gen_guide_render(root) {
+        .Ok(s) => s,
+        .Err(errs) => {
+            guide_print_errs(errs.view_of())
+            return 1u8
+        },
+    }
+    let dir: str = guide_trim_out_dir(out_dir)
+    match kz_lstat(dir) {
+        .Ok(.Some(st)) => {
+            if !(st.kind is std.sys.FileKind.Dir) {
+                std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: not a regular directory"))
+                return 2u8
+            }
+        },
+        .Ok(.None) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: not found"))
+            return 2u8
+        },
+        .Err(kind) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: ${kind}"))
+            return 2u8
+        },
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir}: ${kind}"))
+            return 2u8
+        },
+    }
+    let drifted: bool = false
+    for e in entries {
+        if !guide_is_expected_leaf(set.cards.view_of(), e.name) {
+            drifted = true
+        }
+    }
+    match guide_check_dir_file("${dir}/topics.tsv", set.topics_tsv) {
+        .Failed => return 2u8,
+        .Drift => drifted = true,
+        .Match => (),
+    }
+    for card in set.cards {
+        match guide_check_dir_file("${dir}/${card.id}.md", card.text) {
+            .Failed => return 2u8,
+            .Drift => drifted = true,
+            .Match => (),
+        }
+    }
+    if !drifted { return 0u8 }
+    let spec: GenSpec = GenSpec { label: "gen-guide", cmd_prefix: "bdev gen-guide" }
+    let cmd: str = gen_drift_cmd(spec, root, out_dir)
+    std.sys.Stdio.eprintln(bdev_escape_diag("gen-guide: ${out_dir} is out of date; regenerate with `${cmd}`"))
+    1u8
+}
+
+/// Runs `bdev gen-guide [--root DIR] [--check] [--out DIR]`; answers the exit code.
 pub fn run_gen_guide(root_opt: Option<str>, check: bool, out_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(root) = gen_resolve_root("gen-guide", root_opt) else { return 1u8 }
-    if check {
-        return gen_guide_check(root, out_opt ?? "${root}/${GUIDE_OUT_REL}")
+    if out_opt is .Some(dir) && dir.len() == 0u64 {
+        std.sys.Stdio.eprintln("gen-guide: --out directory must not be empty")
+        return 2u8
     }
-    gen_write_rendered("gen-guide", out_opt, gen_guide_render(root))
+    if check {
+        return match out_opt {
+            .Some(dir) => gen_guide_check(root, dir),
+            .None => match gen_guide_render(root) {
+                .Ok(_) => 0u8,
+                .Err(errs) => {
+                    guide_print_errs(errs.view_of())
+                    1u8
+                },
+            },
+        }
+    }
+    let .Some(out_dir) = out_opt else {
+        std.sys.Stdio.eprintln("gen-guide: pass --out DIR to stage guide cards or --check to validate")
+        return 2u8
+    }
+    match gen_guide_render(root) {
+        .Ok(set) => guide_write_dir(out_dir, set),
+        .Err(errs) => {
+            guide_print_errs(errs.view_of())
+            1u8
+        },
+    }
 }

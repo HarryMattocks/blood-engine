@@ -1008,7 +1008,7 @@ reject_stage_output_collisions() {
         _rsoc_cmp=$(stage_cmp_path "$_rsoc_val" "$_rsoc_cwd") || die "refusing directory target: $_rsoc_val"
         _rsoc_cmp_ns=${_rsoc_cmp%/}
         case $_rsoc_cmp in
-            "$_rsoc_base"|"$_rsoc_base_ns/skill"|"$_rsoc_base_ns/migrations"|"$_rsoc_base_ns/skill/"*|"$_rsoc_base_ns/migrations/"*)
+            "$_rsoc_base"|"$_rsoc_base_ns/skill"|"$_rsoc_base_ns/migrations"|"$_rsoc_base_ns/guide"|"$_rsoc_base_ns/skill/"*|"$_rsoc_base_ns/migrations/"*|"$_rsoc_base_ns/guide/"*)
                 die "refusing directory target: $_rsoc_val" ;;
         esac
         case $_rsoc_base in
@@ -1234,8 +1234,8 @@ mode_stage() {
     reject_stage_output_collisions "$_share_phys" "$_cwd_phys" "$_readme_out" "$_upgrade_out" "$_diff_out" "$_sigs_tar_out"
 
     make_work
-    rm -rf -- "$share_out/skill" "$share_out/migrations" || die "cannot clear share-out"
-    mkdir -p -- "$share_out/skill" "$share_out/migrations" || die "cannot create share-out directories"
+    rm -rf -- "$share_out/skill" "$share_out/migrations" "$share_out/guide" || die "cannot clear share-out"
+    mkdir -p -- "$share_out/skill" "$share_out/migrations" "$share_out/guide" || die "cannot create share-out directories"
 
     _skill_src=$_root/skills/blood
     valid_text "$_skill_src" || die "invalid skills/blood path"
@@ -1362,6 +1362,52 @@ mode_stage() {
         done < "$work/mig-entries"
     fi
 
+    _guide_dir=$share_out/guide
+    _guide_root_bdev=$(to_bdev_path "$_root") || die "cannot convert root path for bdev"
+    _guide_out_bdev=$(to_bdev_path "$_guide_dir") || die "cannot convert guide-out path for bdev"
+    "$bdev" gen-guide --root "$_guide_root_bdev" --out "$_guide_out_bdev" || die "gen-guide failed"
+    [ -d "$_guide_dir" ] && [ ! -L "$_guide_dir" ] || die "staged guide is not a regular directory: $_guide_dir"
+    [ -f "$_guide_dir/topics.tsv" ] && [ ! -L "$_guide_dir/topics.tsv" ] || die "missing staged guide/topics.tsv"
+    _guide_nl=$work/guide-nl
+    rm -f -- "$_guide_nl"
+    find "$_guide_dir" -exec sh -c '
+        flag=$1; nl=$2; cr=$3; shift 3
+        for p in "$@"; do
+            case $p in
+                *"$nl"*|*"$cr"*) : > "$flag"; exit 0 ;;
+            esac
+        done
+    ' sh "$_guide_nl" "$nl" "$cr" {} + || die "find failed"
+    [ ! -e "$_guide_nl" ] || die "refusing newline or carriage return in staged guide entry name"
+    find "$_guide_dir" -print > "$work/guide-raw" || die "find failed"
+    LC_ALL=C sort < "$work/guide-raw" > "$work/guide-entries" || die "sort failed"
+    _guide_cards=0
+    while IFS= read -r _gp || [ -n "$_gp" ]; do
+        if [ "$_gp" = "$_guide_dir" ]; then continue; fi
+        case $_gp in
+            "$_guide_dir"/*) _gname=${_gp#"$_guide_dir"/} ;;
+            *) die "unexpected path outside staged guide: $_gp" ;;
+        esac
+        [ -f "$_gp" ] && [ ! -L "$_gp" ] || die "staged guide entry is not a regular file: $_gp"
+        case $_gname in
+            */*) die "unexpected nested entry under staged guide: $_gname" ;;
+            topics.tsv) ;;
+            *.md)
+                _gid=${_gname%.md}
+                case $_gid in
+                    ''|[!a-z]*|*[!a-z0-9-]*) die "invalid staged guide card filename: $_gname" ;;
+                esac
+                _guide_cards=$((_guide_cards + 1))
+                ;;
+            *) die "unexpected file under staged guide: $_gname" ;;
+        esac
+        [ -s "$_gp" ] || die "staged guide file is empty: $_gp"
+        file_has_no_nul "$_gp" || die "staged guide file contains NUL bytes: $_gp"
+        _gp_bdev=$(to_bdev_path "$_gp") || die "cannot convert path for bdev"
+        "$bdev" release-diff --check "$_gp_bdev" --max-bytes 16777216 || die "leak check failed for $_gp"
+    done < "$work/guide-entries"
+    [ "$_guide_cards" -gt 0 ] || die "staged guide contains no topic cards"
+
     _api_diff=$share_out/migrations/api-diff.txt
     _made_diff=0
     if [ -n "$_prev_dir" ]; then
@@ -1426,7 +1472,7 @@ mode_stage() {
         "$bdev" release-diff --check "$_fb" --max-bytes 0 || die "leak check failed for $_f"
     done
 
-    for _sd in skill migrations; do
+    for _sd in skill migrations guide; do
         _sdir=$share_out/$_sd
         [ -d "$_sdir" ] && [ ! -L "$_sdir" ] || die "missing staged $_sd directory"
         find "$_sdir" -type d -exec chmod 0755 {} + || die "cannot normalize directory modes"

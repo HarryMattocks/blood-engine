@@ -96,11 +96,6 @@ priv fn dd_trim_sp(s: str) -> str {
     s[a..e].clone()
 }
 
-
-priv fn dd_stale(where: str) -> str {
-    "${where}: not what compiler/drive/guide_data.blood has; run bdev gen-guide --out compiler/drive/guide_data.blood"
-}
-
 /// `s + 0` for non-negative integer caps: skip leading spaces/tabs, take the leading digit run,
 /// saturate at u64 max, and return 0 when there is no digit.
 priv fn dd_parse_cap(s: str) -> u64 {
@@ -339,12 +334,6 @@ priv fn dd_lines_join(text: str) -> str {
     out
 }
 
-/// The guide card's `GUIDE_DOC_*` key: drop `.md`, replace `-` with `_`, and ASCII-uppercase.
-priv fn dd_guide_key(id: str) -> str {
-    let stem: str = if id.ends_with(".md") { id[0u64..id.len() - 3u64].clone() } else { id.clone() }
-    guide_upper_id(stem)
-}
-
 /// Check #18: docs drift. Returns `.None` when git fails, a stat/read fails closed, a tracked
 /// path carries U+FFFD, or a page or required file is not valid UTF-8.
 pub fn kaizen_check_docs_drift(mut t: KaizenTally, root: str) -> Option<()> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -390,7 +379,7 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
     let required: Vec<str> = [
         "tools/docs-budget.tsv", "docs/guide/README.md", "docs/guide/topics.tsv",
         "docs/guide/examples_tests.blood", "pkg/ui/app/guide_tests.blood",
-        "compiler/drive/guide_data.blood", "pkg/README.md",
+        "pkg/README.md",
     ]
     for rel in required {
         let esc_rel: str = kaizen_llvm_exit_escape_path(rel)
@@ -406,6 +395,15 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
         if !(rst is .Some(true)) {
             fails.push("${esc_rel}: missing")
         }
+    }
+    let retired_guide: str = "compiler/drive/guide_data.blood"
+    match kz_lstat("${root}/${retired_guide}") {
+        .Ok(.Some(_)) => fails.push("${retired_guide}: retired generated file; delete it"),
+        .Ok(.None) => (),
+        .Err(kind) => {
+            dd_err("docs drift: cannot stat ${retired_guide} (${kind})")
+            return .None
+        },
     }
     let pages: Vec<DdPage> = []
     let page_bytes: Map<str, u64> = Map.new<str, u64>()
@@ -474,10 +472,6 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
             .Some(v) => v,
             .None => return .None,
         }
-        let guide_data_text: str = match dd_load(root, "compiler/drive/guide_data.blood") {
-            .Some(v) => v,
-            .None => return .None,
-        }
         let pkg_readme_text: str = match dd_load(root, "pkg/README.md") {
             .Some(v) => v,
             .None => return .None,
@@ -496,30 +490,57 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
         dd_append_code(examples_text, mut code)
         dd_append_code(guide_tests_text, mut code)
         let haystack: str = "\n${code}"
-        let built: str = ""
-        let shipped: u64 = 0u64
-        for line in kaizen_raw_lines(guide_data_text) {
-            if line.starts_with("priv const GUIDE_DOC_") { shipped += 1u64 }
-            built.push(line)
-            built.push("\n")
-        }
+        let seen_topics: Set<str> = Set.new<str>()
         let tfnr: u64 = 0u64
         for line in kaizen_raw_lines(topics_text) {
             tfnr += 1u64
+            if line.contains("\r") {
+                fails.push("docs/guide/topics.tsv:${tfnr}: contains carriage return")
+                continue
+            }
             if line.len() == 0u64 || line.starts_with("#") { continue }
             let row: Vec<str> = line.split("\t")
-            let id: str = if row.len() > 0u64 { row[0].clone() } else { "" }
-            let cap_s: str = if row.len() > 1u64 { row[1].clone() } else { "" }
-            let title: str = if row.len() > 2u64 { row[2].clone() } else { "" }
-            let summary: str = if row.len() > 3u64 { row[3].clone() } else { "" }
+            if row.len() != 4u64 {
+                fails.push("docs/guide/topics.tsv:${tfnr}: expected 4 tab-separated fields")
+                continue
+            }
+            let id: str = row[0].clone()
+            let cap_s: str = row[1].clone()
+            let title: str = row[2].clone()
+            let summary: str = row[3].clone()
+            let esc_id: str = kaizen_llvm_exit_escape_path(id)
+            let bad: bool = false
+            if !guide_valid_id(id) {
+                fails.push("docs/guide/topics.tsv:${tfnr}: invalid topic id '${esc_id}'")
+                bad = true
+            } else if guide_is_reserved_id(id) {
+                fails.push("docs/guide/topics.tsv:${tfnr}: reserved topic id '${esc_id}'")
+                bad = true
+            } else if seen_topics.contains(id) {
+                fails.push("docs/guide/topics.tsv:${tfnr}: duplicate topic id '${esc_id}'")
+                bad = true
+            }
+            let cap_digits: bool = cap_s.len() > 0u64
+            let cap_nonzero: bool = false
+            for i in 0u64..cap_s.len() {
+                let c: u8 = cap_s.byte(i)
+                if c < '0' || c > '9' { cap_digits = false }
+                else if c != '0' { cap_nonzero = true }
+            }
+            if !cap_digits || !cap_nonzero {
+                let esc_cap: str = kaizen_llvm_exit_escape_path(cap_s)
+                fails.push("docs/guide/topics.tsv:${tfnr}: invalid max_bytes '${esc_cap}'")
+                bad = true
+            }
+            if title.len() == 0u64 || summary.len() == 0u64 {
+                fails.push("docs/guide/topics.tsv:${tfnr}: empty title or summary for '${esc_id}'")
+                bad = true
+            }
+            if bad { continue }
+            let _ = seen_topics.insert(id.clone())
             let key: str = "docs/guide/${id}.md"
             caps.insert_str_view(key, dd_parse_cap(cap_s))
-            let want: str = "{ id: ${guide_raw_str(id)}, title: ${guide_raw_str(title)}, summary: ${guide_raw_str(summary)} }"
-            if !built.contains(want) {
-                fails.push(dd_stale("docs/guide/topics.tsv:${tfnr}"))
-            }
         }
-        let cards: u64 = 0u64
         for pg in pages {
             let pg_path: str = pg.path.clone()
             let esc_page: str = kaizen_llvm_exit_escape_path(pg.path)
@@ -561,7 +582,6 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
                 fails.push("${esc_page}:${sc.from_line}: unclosed code block")
             }
             let sz: u64 = if card {
-                cards += 1u64
                 page_bytes.insert_str_view(pg_path.clone(), sc.text.len())
                 sc.text.len()
             } else {
@@ -591,12 +611,6 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
                 if !is_listed {
                     fails.push("${esc_page}: not listed in ${home}")
                 }
-                if card {
-                    let key: str = dd_guide_key(id)
-                    if !built.contains(" GUIDE_DOC_${key}: str = ${guide_raw_str(sc.text)}\n") {
-                        fails.push(dd_stale(esc_page))
-                    }
-                }
             }
         }
         let cap_keys: Vec<str> = caps.keys()
@@ -605,9 +619,6 @@ priv fn kaizen_check_docs_drift_with_limits(mut t: KaizenTally, root: str, max_i
             if !page_bytes.contains_str(k) {
                 fails.push("${kaizen_llvm_exit_escape_path(k)}: has a size cap but no page")
             }
-        }
-        if shipped != cards {
-            fails.push(dd_stale("docs/guide (${cards} cards)"))
         }
         let pkgs_run: KaizenRun = kaizen_exec("git", [
             "-c", "core.quotepath=false", "ls-files", "-z", "--", "pkg",

@@ -329,6 +329,37 @@ case $cmd in
             printf 'const %s.exclude %s\n' "$tree" "$exclude"
         fi
         ;;
+    gen-guide)
+        g_root=
+        g_out=
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --root) [ $# -ge 2 ] || exit 2; g_root=$2; shift 2 ;;
+                --out) [ $# -ge 2 ] || exit 2; g_out=$2; shift 2 ;;
+                *) exit 2 ;;
+            esac
+        done
+        [ -n "$g_root" ] && [ -n "$g_out" ] && [ -d "$g_out" ] || exit 2
+        case ${STUB_BDEV_GUIDE:-ok} in
+            ok)
+                printf 'language\t500\tBlood Language\tSyntax\n' > "$g_out/topics.tsv" || exit 2
+                printf '# Blood Language\n' > "$g_out/language.md" || exit 2
+                chmod 0600 "$g_out/language.md" || exit 2
+                ;;
+            fail) exit 1 ;;
+            no-topics) printf '# Blood Language\n' > "$g_out/language.md" || exit 2 ;;
+            no-cards) printf '# empty\n' > "$g_out/topics.tsv" || exit 2 ;;
+            bad-name)
+                printf 'language\t500\tBlood Language\tSyntax\n' > "$g_out/topics.tsv" || exit 2
+                printf '# Bad\n' > "$g_out/Bad.md" || exit 2
+                ;;
+            symlink)
+                printf 'language\t500\tBlood Language\tSyntax\n' > "$g_out/topics.tsv" || exit 2
+                ln -s topics.tsv "$g_out/language.md" || exit 2
+                ;;
+            *) exit 2 ;;
+        esac
+        ;;
     release-diff)
         if [ "${1:-}" = --check ]; then
             shift
@@ -683,6 +714,8 @@ assert_ok "stage copied references/std.md" cmp -s "$share_draft/skill/references
 for skip_name in check-examples gen-errors gen-std-sig .DS_Store ._foo; do
     assert_false "stage skipped $skip_name" test -e "$share_draft/skill/$skip_name"
 done
+assert_ok "stage wrote guide/topics.tsv" test -f "$share_draft/guide/topics.tsv"
+assert_ok "stage wrote guide/language.md with mode 0644" test "$(mode_of "$share_draft/guide/language.md")" = 644
 assert_ok "stage wrote the draft UPGRADE.md placeholder" grep -qF 'Draft check build: `releases/pending/v9.8.7.md` has not been added yet.' "$share_draft/migrations/UPGRADE.md"
 printf '%s\n' '# initial release: no prior baseline' '# full API signatures are in std.sig and pkg.sig' > "$work/want-initial-diff.txt" || exit 2
 assert_ok "stage wrote the initial-release api-diff.txt" cmp -s "$share_draft/migrations/api-diff.txt" "$work/want-initial-diff.txt"
@@ -759,6 +792,27 @@ printf '# Upgrading to Blood 9.8.7\n' > "$r_up/releases/pending/v9.8.7.md" || ex
 printf '\000' >> "$r_up/releases/pending/v9.8.7.md" || exit 2
 run_bad "--stage rejects pending notes containing NUL" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-nul-share" --readme-out "$work/up-nul/README.md" --require-upgrade
 assert_ok "NUL pending error names NUL" grep -q 'NUL' "$last_err"
+
+# Staged share/guide validation (via bdev gen-guide) and collision check
+r_guide=$(new_root guide)
+for gmode in fail no-topics no-cards bad-name symlink; do
+    run_bad "--stage rejects gen-guide mode $gmode" env STUB_BDEV_GUIDE="$gmode" sh "$stage" --stage \
+        --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+        --share-out "$work/guide-$gmode-share" --readme-out "$work/guide-$gmode/README.md"
+done
+run_bad "--stage fails when release-diff --check rejects guide/topics.tsv" env STUB_BDEV_REJECT=topics.tsv sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-rej-share" --readme-out "$work/guide-rej/README.md"
+assert_ok "rejected guide/topics.tsv names leak check" grep -q 'leak check failed for' "$last_err"
+run_bad "--stage refuses --readme-out inside share-out/guide" sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-col-share" --readme-out "$work/guide-col-share/guide/README.md"
+mkdir -p "$work/guide-stale-share/guide" || exit 2
+printf 'stale\n' > "$work/guide-stale-share/guide/old.md" || exit 2
+run_ok "--stage clears stale share-out/guide files" sh "$stage" --stage \
+    --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
+    --share-out "$work/guide-stale-share" --readme-out "$work/guide-stale/README.md"
+assert_false "stale guide/old.md removed" test -e "$work/guide-stale-share/guide/old.md"
 
 # Optional releases/migrations/to-X.Y.Z.blood staging
 r_mig=$(new_root rel-migrations)
