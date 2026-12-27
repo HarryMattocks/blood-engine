@@ -612,10 +612,12 @@ priv fn refine_lit_prove(
     }
 }
 
-/// `value`, a value of refined type `expected` whose base it already is, when the graph written
-/// so far proves its range inside the type's law: the same bits under the refined type. A range
-/// wholly outside the law is refused here.
-pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+@derive(Copy)
+priv enum RangeProof { Value { value: u32 }, ProjectViewed { depth: u64 } }
+
+/// Prove `value` fits `expected`'s unsigned range law without emitting a `view` projection yet, so
+/// callers draining sibling branches can keep one `s.refine_cache` snapshot across all proofs.
+priv fn range_prove_plan(env: Env, mut s: State, value: u32, expected: blood.TyId, origin: std.meta.Expr) -> Option<RangeProof> fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     let actual = known_ty(mut s, value, at)?
     let law = match refine_range_law_in(
@@ -624,7 +626,7 @@ pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, ori
         .Eligible { span } => span
         .AlreadyBelow => {
             let .Some((_, depth)) = ty_peel_views(s.b.g.types, actual, at)? else { return .None }
-            return if depth == 0 { .Some(refine_retag(mut s, value, expected, origin)) } else { .None }
+            return if depth == 0 { .Some(.Value { value: refine_retag(mut s, value, expected, origin) }) } else { .None }
         }
         .Ineligible => return .None
     }
@@ -632,14 +634,25 @@ pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, ori
     if depth == 0 && refine_lit_prove(
         env, mut s, value, actual, expected, law, .Unsigned, origin,
     )? is .Some(proved) {
-        return .Some(proved)
+        return .Some(.Value { value: proved })
     }
     let .Some(temp) = v_value(env, mut s, value)? else { return .None }
     if !state_refine_range(mut s, env, temp, expected, at)? { return .None }
     if depth == 0 {
-        .Some(v_temp(mut s, temp, expected, origin))
+        .Some(.Value { value: v_temp(mut s, temp, expected, origin) })
     } else {
-        .Some(refine_project_viewed(env, mut s, value, expected, depth, origin)?)
+        .Some(.ProjectViewed { depth })
+    }
+}
+
+/// `value`, a value of refined type `expected` whose base it already is, when the graph written
+/// so far proves its range inside the type's law: the same bits under the refined type. A range
+/// wholly outside the law is refused here.
+pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    match range_prove_plan(env, mut s, value, expected, origin)? {
+        .Some(.Value { value: proved }) => .Some(proved)
+        .Some(.ProjectViewed { depth }) => .Some(refine_project_viewed(env, mut s, value, expected, depth, origin)?)
+        .None => .None
     }
 }
 

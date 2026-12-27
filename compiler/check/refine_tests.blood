@@ -2191,6 +2191,7 @@ test "stacked refined types compare views strictly and accept 32-layer chains" {
     assert rf_named_outcome("", "${chain}fn f(x: W${prev}) -> W${top} { x }") == "rej:type_mismatch"
     assert rf_named_outcome("", "${chain}fn g(x: str) -> W${top} { x }") == "rej:type_mismatch"
     assert rf_named_outcome("", "${chain}fn h(x: W${top}) -> Sib { x }") == "ok"
+    assert rf_named_outcome("", "${chain}fn hv(x: view W${top}) -> Sib { x }") == "ok"
     assert rf_named_outcome("", "${chain}fn lit() -> W${top} { let v: u64 = 5u64\n v }") == "ok"
     assert rf_named_outcome(
         "",
@@ -2667,6 +2668,7 @@ fn take_pos(x: Pos) -> Pos { x }
         ("if_ne", "fn f(v: view u64) -> Pos { if v != 0 { take_pos(v) } else { 1 } }", "ok"),
         ("match_views", "fn f(v: view u64, d: view Pos) -> Pos { match v { n if n > 0 => n, _ => d } }", "ok"),
         ("match_ret", "fn f(v: view u64) -> Pos { match v { n if n > 0 => n, _ => return 1 } }", "ok"),
+        ("match_many", "fn f(k: u64, v: view u64) -> Pos requires v > 0 { match k { 0 => v, 1 => v, 2 => v, 3 => v, _ => v } }", "ok"),
         ("sub", "fn f(v: view Base) -> Sub { if v >= 5 { v } else { return 5 } }", "ok"),
         ("vv_sub", "fn f(v: view (view Sub)) -> Pos { v }", "ok"),
         ("unproved", "fn f(v: view u64) -> Pos { v }", "check:type_mismatch"),
@@ -2713,4 +2715,46 @@ fn entry() -> u64 {
 }
 """
     assert ix_e2e_status(e2e) == "ok 22"
+
+    // Pre-guard `view u8` temp dereferenced inside the guard, plus single-snapshot reuse across
+    // multiple deferred `view u8 -> Bit` arms in `branch_join_drain`.
+    let env = fx_env([std.meta.ExprNode.Unit], rm_bit_sig())
+    let s = fx_state(env)
+    let byte = ty(mut s, .Int { signed: false, bits: 8 }, fx_at(0))?
+    let vbyte = ty(mut s, .View { elem: byte }, fx_at(0))?
+    let bool_ty = ty(mut s, .Bool, fx_at(0))?
+    let bit = ty(mut s, rm_named(0), fx_at(0))?
+    let never = ty(mut s, .Never, fx_at(0))?
+    let v_loc = new_local(mut s, vbyte, blood.Binder.View)
+    let v_place = s.b.local(blood.Ordinal.of(v_loc.to_u64()))?
+    let base = s.b.read(v_place, .View)?
+    let one = s.b.pure(byte, .Lit { bits: 1 }, [])?
+    let cond = s.b.pure(bool_ty, .Binary { op: .Le }, [.Temp { temp: base }, .Temp { temp: one }])?
+    let yes_bb = s.b.new_block()
+    let no_bb = s.b.new_block()
+    s.b.end(.Branch { cond, yes: yes_bb, no: no_bb })?
+    s.b.enter(yes_bb)?
+    let deref_p = s.b.step(s.b.root(.Temp { temp: base }, vbyte), .Deref, byte)
+    let deref_t = s.b.read(deref_p, .View)?
+    assert !state_refine_range(mut s, env, base, bit, fx_at(0))?
+    assert state_refine_range(mut s, env, deref_t, bit, fx_at(0))?
+
+    let mode = Mode.Check { expected: bit, origin: ExpectOrigin.Return { site: fx_at(0) } }
+    let bj = branch_join_new(mode, .Check, 3, fx_at(0))
+    bj.has_deferred = true
+    let ends: Vec<VArmEnd> = []
+    for _ in 0..3 {
+        let r = s.b.read(v_place, .View)?
+        let n = v_temp(mut s, r, vbyte, fx_e(0))
+        bj.branches.push(CheckedBranch { state: .DeferredRange, origin: fx_e(0), obs_from: 0, obs_to: 0 })
+        ends.push(VArmEnd { at: .Some(yes_bb), n })
+    }
+    assert refine_range_eligible(env, mut s, vbyte, bit, fx_at(0))?
+    s.refine_cache = .None
+    let epoch0 = s.b.epoch
+    let types0 = s.b.g.types.nodes.len()
+    let join = never
+    branch_join_drain(env, mut s, bj, mut join, mut ends, .Some(yes_bb))?
+    assert s.refine_cache is .Some(cache) && cache.key.epoch == epoch0 && cache.key.types == types0
+    assert s.b.epoch > epoch0
 }
