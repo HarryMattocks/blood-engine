@@ -106,3 +106,13 @@ pub fn MutPtr.take<T: std.Storable + ?Discard>(p: MutPtr<T>) -> T needs { std.Un
     ffi_ptr_nonnull(p.addr)
     std.rt.cell_load_at<T>(p.addr)
 }
+
+/// The `T` at address `addr`, with no test at all: for an interpreter's own stack and code, whose
+/// addresses it made itself and keeps in range by its own invariants. `Ptr.read` is the form for
+/// addresses that come from C.
+@inline(always)
+pub fn std.ffi.load<T: std.Copy>(addr: u64) -> T needs { std.Unsafe } { std.rt.cell_load_at<T>(addr) }
+
+/// Stores `value` at address `addr`, with no test at all: see `std.ffi.load`.
+@inline(always)
+pub fn std.ffi.store<T: std.Copy>(addr: u64, move value: T) needs { std.Unsafe } { std.rt.cell_store_at<T>(addr, move value) }
